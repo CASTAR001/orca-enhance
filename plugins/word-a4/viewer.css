@@ -1,0 +1,8 @@
+* { box-sizing: border-box; }
+body { margin: 0; height: 100vh; display: flex; flex-direction: column; background: var(--orca-muted,#eee); font: 13px system-ui,sans-serif; }
+#viewport { flex: 1; min-height: 0; overflow: auto; padding: 12px; scrollbar-gutter: stable; }
+#paper { width: max-content; margin-inline: auto; }
+footer { display: flex; align-items: center; gap: 8px; padding: 6px 12px; background: var(--orca-background,white); color: var(--orca-foreground,#292522); }
+#status { margin-inline-end: auto; }
+button { font: inherit; color: inherit; border: 0; border-radius: 5px; padding: 4px 8px; background: transparent; }
+button[aria-pressed=true] { background: var(--orca-muted,#eee); }

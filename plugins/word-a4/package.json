@@ -1,0 +1,9 @@
+{
+  "name": "orca-word-a4",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": { "build": "node build.mjs" },
+  "dependencies": { "@zip.js/zip.js": "2.25.1", "ooxml-pages": "0.4.0" },
+  "devDependencies": { "esbuild": "0.28.2" }
+}

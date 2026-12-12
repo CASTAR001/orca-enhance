@@ -1,0 +1,147 @@
+// Keep only measurement fields. Reading streamed content here would subscribe the panel to every text delta.
+export function measurement(message) {
+  const { id, type, time } = message
+  const row = { id, type, created: time.created }
+  if (type !== 'assistant' && type !== 'compaction') return row
+  const { model, tokens } = message
+  return {
+    ...row,
+    model: model?.providerID && (model.id || model.modelID) ? model.providerID + '/' + (model.id || model.modelID) : '?',
+    usage: tokens && {
+      input: tokens.input, read: tokens.cache.read, write: tokens.cache.write,
+      output: tokens.output, reasoning: tokens.reasoning,
+    },
+    first: time.firstToken, streamed: time.streamed,
+    ended: time.completed != null || !!message.error || message.status === 'completed' || message.status === 'failed',
+    failed: !!message.error || message.status === 'failed' || message.status === 'cancelled',
+    terminal: !!message.error || (!!message.finish && !['tool-calls', 'unknown'].includes(message.finish)),
+  }
+}
+
+// The live store owns the entire suffix (including edits or a committed undo). Keep server sequence order.
+export function mergeHistory(pages, live) {
+  const rows = new Map()
+  const first = live[0]?.id
+  for (const row of pages) {
+    if (row.id === first) break
+    rows.set(row.id, row)
+  }
+  for (const row of live) rows.set(row.id, row)
+  return [...rows.values()]
+}
+
+function generationRate(steps) {
+  let elapsed = 0
+  let generated = 0
+  let includesWait = false
+  for (const step of steps) {
+    if (!step.ended || step.failed || !step.usage || step.streamed == null) return
+    const duration = step.streamed - (step.first ?? step.created)
+    if (!Number.isFinite(duration) || duration < 0) return
+    includesWait ||= step.first == null
+    elapsed += duration
+    generated += step.usage.output + step.usage.reasoning
+  }
+  if (elapsed > 0 && generated > 0) return { tps: generated * 1000 / elapsed, includesWait }
+}
+
+function recentTurn(rows, running, complete, onTurn) {
+  const legacy = !rows.some(row => row.type === 'idle')
+  let steps = []
+  let last
+  let bounded = complete
+  let sawInput = false
+  for (const row of rows) {
+    if (row.type === 'idle' || (legacy && ['user', 'synthetic'].includes(row.type))) {
+      if (steps.length) {
+        last = { steps, bounded }
+        if (bounded) onTurn?.(steps)
+      }
+      steps = []
+      // In a partial legacy-looking page an earlier idle marker could still be missing.
+      bounded = complete || row.type === 'idle'
+      sawInput = false
+    } else if (!sawInput && ['user', 'synthetic'].includes(row.type)) {
+      steps = []
+      sawInput = true
+    } else if (row.type === 'assistant') {
+      steps.push(row)
+    }
+  }
+  const tail = steps.at(-1)
+  if (tail?.ended && (!running || tail.terminal)) {
+    if (bounded) onTurn?.(steps)
+    return { steps, bounded, previous: false }
+  }
+  return last && { ...last, previous: running || !!tail }
+}
+
+export function modelReferences(rows, complete) {
+  const byModel = new Map()
+  recentTurn(rows, false, complete, steps => {
+    const model = steps[0].model
+    if (!model || model === '?' || !steps.every(s => s.ended && !s.failed && s.model === model)) return
+    const speed = generationRate(steps)
+    if (speed) byModel.set(model, { model, ...speed, at: steps.at(-1).streamed, turnEnd: steps.at(-1).id })
+  })
+  return [...byModel.values()].sort((a, b) => b.at - a.at).slice(0, 24)
+}
+
+export function summarize(rows, { model = '', since = -Infinity, until = Infinity, running = false, complete = true } = {}) {
+  const totals = { input: 0, read: 0, write: 0, output: 0, reasoning: 0 }
+  const models = new Set()
+  let latestModel
+  let missing = 0
+  let compactionTokens = 0
+  let counted = 0
+  let lastHit, lastCallModel, hitChange, ttft
+  let generated = 0, elapsed = 0
+  const recentRates = []
+  const included = row => (!model || model === row.model) && row.created >= since && row.created < until
+  for (const row of rows) {
+    if (row.type !== 'assistant' && row.type !== 'compaction') continue
+    models.add(row.model)
+    if (row.type === 'assistant') latestModel = row.model
+    if (!included(row)) continue
+    if (row.type === 'assistant' && row.first >= row.created) ttft = row.first - row.created
+    if (!row.usage) {
+      if (row.ended) missing++
+      continue
+    }
+    counted++
+    if (row.type === 'assistant') {
+      const denominator = row.usage.input + row.usage.read + row.usage.write
+      const next = denominator > 0 ? row.usage.read / denominator : undefined
+      hitChange = lastCallModel === row.model && lastHit != null && next != null ? next - lastHit : undefined
+      lastHit = next
+      lastCallModel = row.model
+      const duration = row.streamed - (row.first ?? row.created)
+      const tokens = row.usage.output + row.usage.reasoning
+      if (row.ended && duration >= 500 && tokens > 0) {
+        generated += tokens
+        elapsed += duration
+        if (recentRates.length === 12) recentRates.shift()
+        recentRates.push(tokens * 1000 / duration)
+      }
+    }
+    for (const field of Object.keys(totals)) {
+      totals[field] += row.usage[field]
+      if (row.type === 'compaction') compactionTokens += row.usage[field]
+    }
+  }
+  const inputTotal = totals.input + totals.read + totals.write
+  const turn = recentTurn(rows, running, complete)
+  const settled = turn?.bounded && turn.steps.every(included) ? turn.steps : []
+  const speed = settled.length ? generationRate(settled) : undefined
+  let turnHit
+  if (settled.length && settled.every(step => step.ended && step.usage)) {
+    const read = settled.reduce((sum, step) => sum + step.usage.read, 0)
+    const total = settled.reduce((sum, step) => sum + step.usage.input + step.usage.read + step.usage.write, 0)
+    if (total > 0) turnHit = read / total
+  }
+  const usage = { uncachedInput: totals.input, cacheRead: totals.read, cacheWrite: totals.write,
+    totalInput: inputTotal, output: totals.output, reasoning: totals.reasoning }
+  return { totals, usage, inputTotal, hit: inputTotal ? totals.read / inputTotal : undefined, missing, counted,
+    compactionTokens, models: [...models].sort(), latestModel, speed, turnHit, previous: !!turn?.previous,
+    lastHit, hitChange, ttft, average: elapsed ? generated * 1000 / elapsed : undefined, recentRates }
+}

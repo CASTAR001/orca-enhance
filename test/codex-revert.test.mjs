@@ -1,0 +1,152 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { captureCodexSnapshot } from '../lib/metrics-core/codex-otlp.mjs'
+import { rolloutPaths } from '../lib/metrics-core/codex-rollout.mjs'
+import { createMetricsBar } from '../lib/metrics-core/status-bar.mjs'
+import { exportedReading, watchExport } from '../plugins/opencode-metrics/src/exports.mjs'
+
+const epoch = Date.parse('2026-12-07T23:59:40Z')
+const uuid = ms => (epoch + ms).toString(16).padStart(12, '0').replace(/^(.{8})/, '$1-') + '-71c3-b333-123456789abc'
+const id = uuid(0), replacement = uuid(30000), later = uuid(60000)
+const cwd = '/synthetic'
+const line = (ordinal, type, payload) => JSON.stringify({
+  timestamp: new Date(epoch + ordinal * 1000).toISOString(), ordinal, type, payload
+}) + '\n'
+const meta = (base, thread = id, directory = cwd) => line(base?.end_ordinal_exclusive || 0, 'session_meta', {
+  id: thread, cwd: directory, base_instructions: { text: '合成'.repeat(4000) }, history_mode: 'paginated', history_base: base
+})
+const boundary = (thread_id, text, ordinal) => ({
+  thread_id, end_ordinal_exclusive: ordinal, end_byte_offset: Buffer.byteLength(text)
+})
+function turn(n, cached, output, sum, accumulated) {
+  const turn_id = 'turn-' + n
+  return line(n, 'event_msg', { type: 'task_started', turn_id }) +
+    line(n + 1, 'event_msg', { type: 'token_count', info: {
+      last_token_usage: { input_tokens: 100, cached_input_tokens: cached, output_tokens: output },
+      total_token_usage: { input_tokens: n === 1 ? 100 : 200, cached_input_tokens: accumulated, output_tokens: sum }
+    } }) + line(n + 2, 'event_msg', { type: 'task_complete', turn_id, duration_ms: 2000 })
+}
+const first = meta() + turn(1, 80, 20, 20, 80)
+const base = boundary(id, first, 4)
+const prefix = meta(base) + line(5, 'session_settings', {})
+
+function fixture(t, wal = true) {
+  const home = mkdtempSync(join(tmpdir(), 'metrics-revert-'))
+  const previous = process.env.CODEX_HOME
+  process.env.CODEX_HOME = home
+  const scope = { directory: cwd, harness: 'codex', workspaceId: 'w', metricsDirectory: join(home, 'receipts') }
+  const index = join(home, 'state_5.sqlite')
+  const db = new DatabaseSync(index)
+  t.after(() => {
+    if (previous === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = previous
+    if (db.isOpen) db.close()
+    rmSync(home, { recursive: true, force: true })
+  })
+  if (wal) db.exec('PRAGMA journal_mode=WAL')
+  db.exec('CREATE TABLE threads(id TEXT PRIMARY KEY, rollout_path TEXT, archived INTEGER)')
+  const select = path => db.prepare('INSERT OR REPLACE INTO threads VALUES(?,?,0)').run(id, path)
+  function write(segment, text, thread = id) {
+    const path = rolloutPaths(home, thread, segment).at(-1)
+    mkdirSync(dirname(path), { recursive: true })
+    writeFileSync(path, text)
+    return path
+  }
+  const old = write(id, first + turn(4, 40, 40, 60, 120))
+  select(old)
+  const read = () => exportedReading(scope, id)
+  const values = () => {
+    const row = read()
+    return [row.summary.hit, row.sessionHit, row.summary.speed?.tps]
+  }
+  return { home, index, scope, db, old, read, values, select, write }
+}
+
+test('same-ID revert follows the committed WAL pointer, rebinds the watch, and restores older status values', async t => {
+  const f = fixture(t)
+  const next = f.write(replacement, prefix)
+  f.write(later, meta() + turn(1, 90, 180, 180, 90)) // never committed
+  const painted = []
+  const bar = createMetricsBar({ call: async (_, patch) => painted.push(patch.text) })
+  await bar.bind(f.scope, id)
+  const paint = () => bar.update(f.scope, id, f.read())
+  await paint()
+  assert.equal(painted.at(-1), 'Codex · 缓存 40% · TPS ≈ 20')
+  let changed
+  const stop = watchExport(f.scope, id, () => changed.resolve())
+  t.after(stop)
+  async function expectUpdate(change, expected, text) {
+    changed = Promise.withResolvers()
+    const timeout = setTimeout(() => changed.reject(Error('missing watcher update')), 4500)
+    try { change(); await changed.promise } finally { clearTimeout(timeout) }
+    await paint()
+    assert.equal(painted.at(-1), 'Codex · ' + text)
+    assert.deepEqual(f.values(), expected)
+  }
+  f.db.exec('BEGIN')
+  f.select(next)
+  assert.deepEqual(f.values(), [.4, .6, 20])
+  await expectUpdate(() => f.db.exec('COMMIT'), [.8, .8, 10], '缓存 80% · TPS ≈ 10')
+  const [start, usage, done] = turn(6, 20, 60, 80, 100).split('\n')
+  await expectUpdate(() => appendFileSync(next, start + '\n' + usage + '\n'), [.2, .5, 60], '缓存 20% · TPS ≈ 60')
+  await expectUpdate(() => appendFileSync(next, done + '\n'), [.2, .5, 30], '缓存 20% · TPS ≈ 30')
+  await expectUpdate(() => f.select(f.write(later, meta(boundary(replacement, prefix, 6)))),
+    [.8, .8, 10], '缓存 80% · TPS ≈ 10')
+  await expectUpdate(() => f.select(f.write(uuid(90000), meta())), [null, undefined, undefined], '缓存 — · TPS —')
+})
+
+test('a discarded OTLP speed cannot return with a later usage-only snapshot', t => {
+  const f = fixture(t)
+  const record = (ms, tps) => captureCodexSnapshot(f.scope.metricsDirectory, { threadId: id,
+    observedAtUnixNano: String(BigInt(epoch + ms) * 1000000n), totalInput: 100, cacheRead: 50, tps })
+  record(20000, 123)
+  assert.deepEqual(f.values(), [.5, .6, 123])
+  f.select(f.write(replacement, meta(base)))
+  assert.deepEqual(f.values(), [.8, .8, 10])
+  record(35000)
+  assert.deepEqual(f.values(), [.5, .8, 10])
+  record(40000, 18)
+  assert.deepEqual(f.values(), [.5, .8, 18])
+  f.select(f.write(later, meta()))
+  assert.deepEqual(f.values(), [null, undefined, undefined])
+})
+
+test('refuse foreign threads, workspaces, invalid boundaries, missing and incompatible indexes', t => {
+  const f = fixture(t)
+  const other = uuid(90000)
+  const foreign = f.write(other, meta(undefined, other) + turn(1, 70, 50, 50, 70), other)
+  f.db.prepare('INSERT INTO threads VALUES(?,?,0)').run(other, foreign)
+  assert.deepEqual(f.values(), [.4, .6, 20])
+  for (const path of [foreign, f.write(replacement, meta(base, id, '/different')),
+    f.write(later, meta({ ...base, end_ordinal_exclusive: 9 })),
+    f.write(uuid(91000), meta({ ...base, end_byte_offset: base.end_byte_offset - 1 })),
+    f.write(uuid(92000), meta({ ...base, thread_id: other }))]) {
+    f.select(path)
+    assert.deepEqual(f.values(), [null, undefined, undefined])
+  }
+  f.select(f.old)
+  f.db.exec('UPDATE threads SET archived=1')
+  assert.equal(f.read().summary.hit, null)
+  f.db.exec('DROP TABLE threads')
+  assert.equal(f.read().summary.hit, null)
+  f.db.close()
+  renameSync(f.index, f.index + '.moved')
+  assert.equal(f.read().summary.hit, null)
+})
+
+test('a locked index does not replay the original, a closed WAL does not acquire sidecars', t => {
+  const f = fixture(t, false)
+  f.select(f.write(replacement, meta(base)))
+  f.db.exec('BEGIN EXCLUSIVE')
+  assert.equal(f.read().summary.hit, null)
+  f.db.exec('ROLLBACK')
+  f.db.exec('PRAGMA journal_mode=WAL')
+  f.db.close()
+  const files = readdirSync(f.home)
+  assert.deepEqual(f.values(), [.8, .8, 10])
+  assert.deepEqual(readdirSync(f.home), files)
+})

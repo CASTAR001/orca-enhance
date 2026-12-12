@@ -1,0 +1,15 @@
+{
+  "manifestVersion": 2,
+  "id": "word-a4",
+  "name": "Word A4 分页阅读",
+  "version": "0.1.0",
+  "execution": "sandboxed-ui",
+  "description": "按 A4 纸张重新分页并随窗宽等比缩放，保留原文档和横向页面。",
+  "license": "MIT",
+  "engines": { "orca": ">=1.4.287" },
+  "capabilities": [],
+  "contributes": { "customEditors": [{
+    "id": "a4", "title": "A4 分页", "extensions": [".docx"], "entry": "index.html",
+    "priority": "default", "contentKind": "bytes", "frame": "isolated"
+  }] }
+}

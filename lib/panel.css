@@ -1,0 +1,42 @@
+:root {
+  color-scheme: light dark;
+  --paper: var(--orca-background, Canvas);
+  --ink: var(--orca-foreground, CanvasText);
+  --quiet: var(--orca-muted-foreground, GrayText);
+  --accent: var(--orca-primary, #ff964f);
+  --panel: color-mix(in srgb, var(--ink) 4%, var(--paper));
+  --line: color-mix(in srgb, var(--ink) 10%, var(--paper));
+}
+* { box-sizing: border-box; }
+body { margin: 0; padding: 16px; color: var(--ink); background: var(--paper); font: 14px/1.55 var(--orca-font-sans, system-ui, sans-serif); }
+button, select, input { font: inherit; color: inherit; }
+button, select, input { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 6px 10px; max-width: 100%; }
+button { cursor: pointer; }
+button:hover { background: color-mix(in srgb, var(--accent) 16%, var(--paper)); }
+button:disabled { cursor: default; opacity: .5; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+header, .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+header { justify-content: space-between; margin-bottom: 12px; }
+h1 { font-size: 17px; margin: 0; }
+h2 { font-size: 15px; margin: 0; }
+p { margin: 8px 0; }
+.quiet, small { color: var(--quiet); }
+.bubble, article { background: var(--panel); border-radius: 16px; padding: 14px; margin-block: 12px; }
+.bubble { background: color-mix(in srgb, var(--accent) 12%, var(--paper)); }
+label { display: block; margin-block: 8px; }
+label > select, label > input { display: block; width: 100%; margin-top: 4px; }
+.numbers { display: grid; grid-template-columns: repeat(auto-fit, minmax(108px, 1fr)); gap: 8px; }
+.numbers > div { padding: 12px; border-radius: 14px; background: var(--panel); }
+.numbers strong { display: block; font-size: 23px; font-weight: 600; font-variant-numeric: tabular-nums; }
+dl { margin: 10px 0; }
+dl > div { display: flex; justify-content: space-between; gap: 12px; padding-block: 5px; }
+dt { color: var(--quiet); }
+dd { margin: 0; font-variant-numeric: tabular-nums; text-align: right; overflow-wrap: anywhere; }
+.spread { justify-content: space-between; }
+.source { overflow-wrap: anywhere; }
+.quota-row + .quota-row { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); }
+progress { width: 100%; height: 6px; accent-color: var(--accent); border: 0; }
+.spark { display: flex; align-items: end; gap: 3px; height: 44px; }
+.spark span { flex: 1; border-radius: 4px 4px 0 0; background: var(--accent); min-width: 3px; }
+[hidden] { display: none !important; }
+@media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto; } }

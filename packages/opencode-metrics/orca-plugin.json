@@ -1,0 +1,34 @@
+{
+  "manifestVersion": 2,
+  "id": "opencode-metrics",
+  "name": "会话缓存与速度",
+  "version": "0.7.5",
+  "description": "跟随本地 OpenCode、Codex 和 AGY 会话，支持手动固定。点击底栏刷新，再点打开监控。Codex 可用本地用量估速，原生 AGY 可按已完成回复估速，并显示 Gemini 最近回复的缓存命中率。",
+  "license": "MIT",
+  "execution": "trusted-worker",
+  "main": "worker.mjs",
+  "engines": { "orca": ">=1.4.287" },
+  "pluginApi": 1,
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "agent:read" },
+    { "kind": "settings:own" },
+    { "kind": "storage:own" }
+  ],
+  "contributes": {
+    "panels": [{ "id": "metrics", "title": "缓存与速度", "icon": "gauge", "entry": "index.html" }],
+    "commands": [{ "id": "metrics.click", "title": "刷新底栏，再点打开监控", "when": "global" }, { "id": "metrics.open", "title": "打开并刷新缓存与速度", "when": "global" }],
+    "statusBarItems": [{ "id": "metrics", "command": "metrics.click" }],
+    "events": [{ "on": "workspace.changed" }, { "on": "agent.status.changed" }],
+    "settings": [{
+      "key": "cliPath", "title": "OpenCode CLI 路径", "type": "string", "default": "", "maxLength": 1024,
+      "description": "留空时 macOS 优先使用 OpenCode.app 内置 CLI，其他系统使用 PATH 中的 opencode.exe 或 opencode。需要 OpenCode 2.4 API。自定义时填写完整可执行文件路径。"
+    }, {
+      "key": "metricsDirectory", "title": "Codex / AGY 指标导出目录", "type": "string", "default": "", "maxLength": 1024,
+      "description": "启用额外采集器时填写私有目录的绝对路径。留空也可读取 Codex 本地用量与近似 TPS。"
+    }, {
+      "key": "codexPort", "title": "Codex 本机遥测端口", "type": "integer", "default": 0, "minimum": 0, "maximum": 65535,
+      "description": "0 为关闭。使用内置接收器时填写 1024–65535 的端口，与 Codex 的本机 OTLP HTTP/JSON 日志导出一致。"
+    }]
+  }
+}

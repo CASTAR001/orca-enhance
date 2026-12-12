@@ -1,0 +1,12 @@
+node_modules/
+.DS_Store
+*.log
+.env*
+*.local
+*.pem
+*.key
+*.sqlite*
+*.db*
+*.jsonl
+coverage/
+.orca/
