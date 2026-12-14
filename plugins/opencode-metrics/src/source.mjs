@@ -15,7 +15,7 @@ export function createSource({ clientFactory, locate, checkpoints }) {
       const client = clientFactory(await locate(scope.runtime), scope.directory)
       shared.throwIfAborted()
       const data = await collect(client, id, scope.directory, shared, {
-        fullHistory, pageLimit: fullHistory ? 100 : 1, seed: checkpoints && (() => checkpoints.seed(scope, id))
+        fullHistory, latestOnly: !fullHistory, seed: checkpoints && (() => checkpoints.seed(scope, id))
       })
       shared.throwIfAborted()
       // A concurrent shallow refresh must not evict the longer, verified prefix.

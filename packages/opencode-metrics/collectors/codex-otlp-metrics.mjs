@@ -254,6 +254,7 @@ function readCodexSnapshot(store, id) {
     order: saved.order,
     observedAt,
     lastRequestHit: saved.totalInput ? saved.cacheRead / saved.totalInput : null,
+    current: { input: saved.totalInput, cached: saved.cacheRead, output: count(saved.totalOutput) },
     tpsBasis: speed && saved.tpsBasis === "first-output-window" ? "first-output-window" : "response-window",
     tps: speed ? saved.tps : null,
     tpsObservedAt: speed ? saved.tpsObservedAt : null
@@ -270,6 +271,7 @@ function captureCodexSnapshot(store, sample) {
     order,
     totalInput: sample.totalInput,
     cacheRead: sample.cacheRead,
+    totalOutput: count(sample.totalOutput),
     tps: sample.tps ?? previous?.tps ?? null,
     tpsBasis: sample.tpsBasis ?? previous?.tpsBasis,
     tpsObservedAt: sample.tps != null ? sample.tpsObservedAt ?? at : previous?.tpsObservedAt ?? null

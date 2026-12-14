@@ -37,6 +37,38 @@ function definitions(entries) {
 var numeric = (value) => Number.isFinite(value) ? new Intl.NumberFormat(void 0, { maximumFractionDigits: 1 }).format(value) : "\u2014";
 var percent = (value) => Number.isFinite(value) ? numeric(value * 100) + "%" : "\u2014";
 
+// plugins/opencode-metrics/src/token-table.mjs
+var integer = (n) => Number.isSafeInteger(n) && n >= 0 ? n : null;
+function openCodeCounts(u) {
+  if (!u) return;
+  const { input, read, write, output, reasoning } = u;
+  const add = (...values) => values.some((v) => integer(v) === null) ? null : integer(values.reduce((a, b) => a + b, 0));
+  return { input: add(input, read, write), cached: integer(read), output: add(output, reasoning) };
+}
+function tokenTable(state) {
+  const { summary } = state;
+  const tokens = state.external ? state.tokens : {
+    current: openCodeCounts(summary.lastUsage),
+    total: summary.counted ? openCodeCounts(summary.totals) : null,
+    partial: !state.complete || !!summary.missing,
+    source: "opencode"
+  };
+  const { current, total, partial, source } = tokens || {};
+  const rows = [["\u8F93\u5165", "input"], ["\u7F13\u5B58\u547D\u4E2D", "cached"], ["\u8F93\u51FA", "output"]].map(([label, k]) => [label, integer(current?.[k]), integer(total?.[k])]);
+  const notes = [];
+  if (source === "statusLine") notes.push("\u6309 AGY \u72B6\u6001\u884C\u539F\u503C\u5C55\u793A\uFF0C\u8F93\u5165\u662F\u5426\u542B\u7F13\u5B58\u672A\u6807\u660E\u3002");
+  else notes.push("\u7F13\u5B58\u547D\u4E2D\u5DF2\u8BA1\u5165\u8F93\u5165\u3002");
+  if (source === "opencode") notes.push("\u8F93\u51FA\u542B\u63A8\u7406\u3002");
+  if (partial) notes.push("\u4EC5\u7EDF\u8BA1\u5DF2\u8BFB\u53D6\u4E14\u6709\u7528\u91CF\u7684\u8BB0\u5F55\u3002");
+  if (tokens?.lagging) notes.push("\u4F1A\u8BDD\u7D2F\u8BA1\u53D6\u81EA\u4E0A\u6B21\u672C\u5730\u8BB0\u5F55\uFF0C\u53EF\u80FD\u5C1A\u672A\u5305\u542B\u6700\u8FD1\u8BF7\u6C42\u3002");
+  if (rows.some((row) => row.includes(null))) notes.push("\u2014 \u8868\u793A\u5C1A\u65E0\u53EF\u9760\u8BA1\u6570\u3002");
+  return {
+    columns: ["Token", source === "gemini" ? "\u6700\u8FD1\u56DE\u590D" : "\u6700\u8FD1\u8BF7\u6C42", partial ? "\u5DF2\u8BFB\u5C0F\u8BA1" : "\u4F1A\u8BDD\u7D2F\u8BA1"],
+    rows,
+    note: notes.join("")
+  };
+}
+
 // plugins/opencode-metrics/src/panel.mjs
 var main = document.getElementById("main");
 var selection = document.getElementById("selection");
@@ -98,6 +130,27 @@ function readSelected(fullHistory = false, preferSnapshot = false, pin = false) 
 function show(state) {
   latest = state;
   draw();
+}
+function usageTable(state) {
+  const { columns, rows, note } = tokenTable(state);
+  const section = element("section", null, "token-usage");
+  const table = element("table");
+  table.setAttribute("aria-label", "\u5F53\u524D\u4F1A\u8BDD Token \u7528\u91CF");
+  const header = table.createTHead().insertRow();
+  for (const title of columns) {
+    const th = element("th", title);
+    th.scope = "col";
+    header.append(th);
+  }
+  const body = table.createTBody();
+  for (const [label, now, sum] of rows) {
+    const tr = body.insertRow();
+    const th = element("th", label);
+    th.scope = "row";
+    tr.append(th, element("td", numeric(now)), element("td", numeric(sum)));
+  }
+  section.append(table, element("small", note));
+  return section;
 }
 function draw() {
   const state = latest || {};
@@ -179,7 +232,7 @@ function draw() {
         item.append(element("strong", value));
         numbers2.append(item);
       }
-      nodes2.push(numbers2);
+      nodes2.push(numbers2, usageTable(state));
       if (state.hitNote) nodes2.push(element("small", "* " + state.hitNote));
       if (state.speedAt != null) nodes2.push(element("small", "\u901F\u5EA6\u6D4B\u91CF\u4E8E " + new Date(state.speedAt).toLocaleString()));
     }
@@ -228,15 +281,16 @@ function draw() {
   const live = liveMatches ? state.estimate : null;
   const speed = live ?? result.speed?.tps;
   const speedText = speed == null ? "\u2014" : `${live != null || result.speed?.includesWait ? "\u2248 " : ""}${numeric(speed)}`;
+  const narrowed = !!model || since !== -Infinity;
   for (const [label, value] of [
-    ["\u4F1A\u8BDD\u7D2F\u8BA1\u547D\u4E2D\u7387", percent(result.hit)],
+    [narrowed ? "\u7B5B\u9009\u547D\u4E2D\u7387" : !state.complete || result.missing ? "\u5DF2\u8BFB\u547D\u4E2D\u7387" : "\u4F1A\u8BDD\u7D2F\u8BA1\u547D\u4E2D\u7387", percent(result.hit)],
     [live != null ? "\u751F\u6210\u4E2D TPS" : result.speed?.includesWait ? "\u56DE\u5408\u5E73\u5747 TPS\uFF08\u542B\u7B49\u5F85\uFF09" : result.previous ? "\u4E0A\u8F6E TPS" : "\u7ED3\u7B97 TPS", speedText]
   ]) {
     const item = element("div", label);
     item.append(element("strong", value));
     numbers.append(item);
   }
-  nodes.push(numbers);
+  nodes.push(numbers, usageTable(state));
   if (!model && state.references?.length) nodes.push(definitions(state.references.map((r) => ["\u4E0A\u6B21\u540C\u6A21\u578B \xB7 " + r.model, numeric(r.tps) + " TPS" + (r.includesWait ? "\uFF08\u542B\u7B49\u5F85\uFF09" : "")])));
   if ((state.persisted || state.warning) && !state.archived) nodes.push(button("\u66F4\u65B0\u5F53\u524D\u4F1A\u8BDD", () => readSelected()));
   if (!state.complete) {
@@ -244,11 +298,12 @@ function draw() {
     if (!state.archived) nodes.push(button("\u8BFB\u53D6\u66F4\u591A\u5386\u53F2\uFF08\u6700\u591A 4,000 \u6761\uFF09", () => readSelected(true)));
   }
   if (result.missing) nodes.push(element("p", `${result.missing} \u4E2A\u5DF2\u7ED3\u675F\u6B65\u9AA4\u672A\u4E0A\u62A5\u7528\u91CF\uFF0C\u672A\u8BA1\u5165\u3002`, "quiet"));
+  if (narrowed) nodes.push(element("h2", "\u7B5B\u9009\u8303\u56F4\u660E\u7EC6"));
   nodes.push(definitions([
     ["\u672A\u7F13\u5B58\u8F93\u5165", numeric(result.totals.input)],
-    ["\u7F13\u5B58\u8BFB\u53D6", numeric(result.totals.read)],
+    ...narrowed ? [["\u7F13\u5B58\u8BFB\u53D6", numeric(result.totals.read)]] : [],
     ["\u7F13\u5B58\u5199\u5165", numeric(result.totals.write)],
-    ["\u8F93\u51FA", numeric(result.totals.output)],
+    ["\u975E\u63A8\u7406\u8F93\u51FA", numeric(result.totals.output)],
     ["\u63A8\u7406", numeric(result.totals.reasoning)],
     ["\u5DF2\u77E5\u8C03\u7528", numeric(result.counted)],
     [result.previous ? "\u4E0A\u8F6E\u7ED3\u7B97\u547D\u4E2D\u7387" : "\u7ED3\u7B97\u56DE\u5408\u547D\u4E2D\u7387", percent(result.turnHit)],

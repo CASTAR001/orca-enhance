@@ -102,6 +102,32 @@ test('a failed write can be retried and incomplete or cancelled turns do not sup
   }
 })
 
+test('a short OpenCode page with a next cursor needs one empty page to establish first-turn TPS', async () => {
+  const { createSource } = await import('../plugins/opencode-metrics/src/source.mjs')
+  const newest = [{ id: 'idle', type: 'idle', time: { created: 3000 } }, msg(2),
+    { id: 'start', type: 'user', time: { created: 1000 } }]
+  const pages = []
+  let older = []
+  const client = async (_, route, params) => {
+    if (!route.endsWith('/message')) return { data: { id: 's', location: { directory: scope.directory } } }
+    pages.push(params.cursor)
+    if (!params.cursor) return { data: newest, cursor: { next: 'more' } }
+    return { data: older, cursor: { next: older.length ? 'even-older' : null } }
+  }
+  const source = () => createSource({ clientFactory: () => client, locate: async () => 'test' })
+  const read = source(), signal = new AbortController().signal
+  const first = await read(scope, 's', signal)
+  assert.equal(first.complete, true)
+  assert.ok(first.summary.speed.tps > 0)
+  assert.equal((await read(scope, 's', signal)).summary.speed.tps, first.summary.speed.tps)
+  assert.deepEqual(pages, [undefined, 'more', undefined])
+  older = [msg(0)]
+  const partial = await source()(scope, 's', signal)
+  assert.equal(partial.complete, false)
+  assert.equal(partial.summary.speed, undefined)
+  assert.equal(pages.length, 5)
+})
+
 test('the next focused refresh reuses the full history just fetched in the panel', async () => {
   const { createSource } = await import('../plugins/opencode-metrics/src/source.mjs')
   const rows = Array.from({length:65}, (_,i) => msg(i)).reverse()

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { appendFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { listedNativeAgy, readLocalAgyUsage, watchLocalAgyUsage } from '../lib/metrics-core/agy-local-usage.mjs'
+import { listedNativeAgy, readLocalAgyUsage, watchLocalAgyUsage, readAgyPanelUsage } from '../lib/metrics-core/agy-local-usage.mjs'
 
 const id = '12345678-1234-4123-8123-123456789abc'
 const at = '2026-12-07T08:55:53Z'
@@ -17,6 +17,32 @@ function fixture(t) {
   mkdirSync(dirname(file), { recursive: true })
   return { home, file, read: () => readLocalAgyUsage(id, home, undefined, '') }
 }
+
+test('AGY panel counts each finished model request, ignores tool payloads and incomplete lines, and resets on rewrite', async t => {
+  const f = fixture(t)
+  const signal = new AbortController().signal
+  const read = () => readAgyPanelUsage(id, signal, undefined, f.home, '')
+  const first = planner({ step_index: 1, output_tokens: 8, tool_calls: [{ text: 'x'.repeat(1200000) }] })
+  const second = planner({ step_index: 3, input_tokens: 12, cache_read_tokens: 24, output_tokens: 0 })
+  writeFileSync(f.file, first+'\n'+JSON.stringify({ type:'TOOL_RESULT', content: planner() })+'\n'+second)
+  assert.deepEqual((await read()).tokens.total, { input:64, cached:16, output:8 })
+  appendFileSync(f.file, '\n')
+  const data = await read()
+  assert.equal(data.sessionHit, .4)
+  assert.deepEqual(data.tokens.current, { input:36, cached:24, output:0 })
+  assert.deepEqual(data.tokens.total, { input:100, cached:40, output:8 })
+  assert.equal(data.tokens.partial, false)
+  assert.ok(!JSON.stringify(data).includes('fixture'))
+  appendFileSync(f.file,first+'\n')
+  assert.equal((await read()).tokens.partial,true)
+  assert.equal((await read()).tokens.total.input,100)
+  assert.deepEqual((await read()).tokens.current, data.tokens.current)
+  writeFileSync(f.file, planner()+'\n')
+  assert.deepEqual((await read()).tokens.total, { input:64, cached:16, output:null })
+  writeFileSync(f.file, planner({input_tokens:{toString:null}, output_tokens:0})+'\n')
+  assert.deepEqual((await read()).tokens.total, { input:null, cached:16, output:0 })
+  await assert.rejects(readAgyPanelUsage(id, AbortSignal.abort(), undefined, f.home, ''), {name:'AbortError'})
+})
 
 test('only the latest completed model reply supplies the hit, including explicit zero or full cache', t => {
   const f = fixture(t)

@@ -16,7 +16,7 @@ export function project(message) {
 
 export function createCollector() {
   let identity, verified, history = [], complete = false, lastMessage, toolLengths = new Map()
-  return async function collect(client, id, directory, signal, { fullHistory = true, pageLimit = fullHistory ? 100 : 2, seed } = {}) {
+  return async function collect(client, id, directory, signal, { fullHistory = true, latestOnly = false, pageLimit = fullHistory ? 100 : 2, seed } = {}) {
     const key = directory + '\n' + id
     const session = identity === key ? verified : await verifySession(client, id, directory, signal)
     const base = identity === key ? { rows: history, complete } : await seed?.()
@@ -37,7 +37,11 @@ export function createCollector() {
       overlap = rows.some(row => existing.has(row.id))
       cursor = response.cursor.next
       ended = cursor == null
-      if (overlap || ended) break
+      // OpenCode 2.5 can return a next cursor even at the beginning of a
+      // short chat. Confirm it once before treating the first turn as bounded.
+      const confirmStart = latestOnly && page === 0 && rows.length > 0 && rows.length < 40 &&
+        !(overlap && base?.complete) && rows.some(row => row.type === 'assistant' && row.ended)
+      if (ended || (!confirmStart && (overlap || latestOnly))) break
       if (cursors.has(cursor)) throw new BridgeError('protocol', 'OpenCode 返回了重复的分页游标。')
       cursors.add(cursor)
     }

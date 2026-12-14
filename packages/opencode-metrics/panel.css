@@ -28,6 +28,12 @@ label > select, label > input { display: block; width: 100%; margin-top: 4px; }
 .numbers { display: grid; grid-template-columns: repeat(auto-fit, minmax(108px, 1fr)); gap: 8px; }
 .numbers > div { padding: 12px; border-radius: 14px; background: var(--panel); }
 .numbers strong { display: block; font-size: 23px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.token-usage { margin-block: 14px; }
+.token-usage table { width: 100%; border-collapse: collapse; table-layout: fixed; font-variant-numeric: tabular-nums; }
+.token-usage :is(th, td) { text-align: right; padding: 6px 0 6px 4px; overflow-wrap: anywhere; border-bottom: 1px solid var(--line); }
+.token-usage th { color: var(--quiet); font-weight: 500; }
+.token-usage th:first-child { text-align: left; width: 26%; padding-left: 0; }
+.token-usage small { display: block; margin-top: 6px; }
 dl { margin: 10px 0; }
 dl > div { display: flex; justify-content: space-between; gap: 12px; padding-block: 5px; }
 dt { color: var(--quiet); }

@@ -21,7 +21,8 @@ function fixture() {
 test('Codex last request and cumulative usage survive unrelated content, partial writes and reloads', () => {
   const f = fixture()
   writeFileSync(f.file,head()+'\n'+count(24)+'\n')
-  assert.deepEqual(f.read(), { lastRequestHit: .2, sessionHit: .5, observedAt: Date.parse('2026-12-07T02:19:36Z') })
+  assert.deepEqual(f.read(), { lastRequestHit: .2, sessionHit: .5, observedAt: Date.parse('2026-12-07T02:19:36Z'),
+    current: { input: 120, cached: 24, output: null }, total: { input: 240, cached: 120, output: null } })
   appendFileSync(f.file,JSON.stringify({type:'response_item',text:count(100)})+'\n'+count(84))
   assert.equal(f.read().lastRequestHit,.2)
   appendFileSync(f.file,'\n'+count(-1)+'\n'+count(121)+'\n'+count(0,0)+'\n')

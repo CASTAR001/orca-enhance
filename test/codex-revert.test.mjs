@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -34,8 +34,8 @@ const first = meta() + turn(1, 80, 20, 20, 80)
 const base = boundary(id, first, 4)
 const prefix = meta(base) + line(5, 'session_settings', {})
 
-function fixture(t, wal = true) {
-  const home = mkdtempSync(join(tmpdir(), 'metrics-revert-'))
+function fixture(t, wal = true, home = mkdtempSync(join(tmpdir(), 'metrics-revert-'))) {
+  mkdirSync(home, { recursive: true })
   const previous = process.env.CODEX_HOME
   process.env.CODEX_HOME = home
   const scope = { directory: cwd, harness: 'codex', workspaceId: 'w', metricsDirectory: join(home, 'receipts') }
@@ -65,6 +65,54 @@ function fixture(t, wal = true) {
   }
   return { home, index, scope, db, old, read, values, select, write }
 }
+
+test('panel token counts use Codex snapshots, including the retained prefix after undo', t => {
+  const f = fixture(t)
+  assert.deepEqual(f.read().tokens, {
+    current: { input: 100, cached: 40, output: 40 }, total: { input: 200, cached: 120, output: 60 }, lagging: false
+  })
+  f.select(f.write(replacement, prefix))
+  const retained = { input: 100, cached: 80, output: 20 }
+  assert.deepEqual(f.read().tokens, { current: retained, total: retained, lagging: false })
+})
+
+test('Orca shared runtime follows only a missing exact thread, including live reverts', async t => {
+  const profile = mkdtempSync(join(tmpdir(), 'metrics-profile-'))
+  const previous = { CODEX_HOME: process.env.CODEX_HOME, ORCA_USER_DATA_PATH: process.env.ORCA_USER_DATA_PATH }
+  process.env.ORCA_USER_DATA_PATH = profile
+  const primary = fixture(t, false)
+  const shared = fixture(t, true, join(profile, 'codex-runtime-home', 'home'))
+  process.env.CODEX_HOME = primary.home
+  t.after(() => {
+    for (const [key, val] of Object.entries(previous)) {
+      if (val === undefined) delete process.env[key]
+      else process.env[key] = val
+    }
+    rmSync(profile, { recursive: true, force: true })
+  })
+  const next = shared.write(replacement, prefix)
+  shared.select(next)
+  assert.equal(primary.read().summary.hit, .4)
+  primary.db.exec('UPDATE threads SET archived=1')
+  assert.equal(primary.read().summary.hit, null)
+  primary.db.exec('DELETE FROM threads')
+  assert.equal(primary.read().summary.hit, .8)
+  assert.equal(exportedReading({ ...primary.scope, directory: '/elsewhere' }, id).summary.hit, null)
+  primary.db.exec('BEGIN EXCLUSIVE')
+  assert.equal(primary.read().summary.hit, null)
+  primary.db.exec('ROLLBACK')
+  const change = Promise.withResolvers()
+  const stop = watchExport(primary.scope, id, () => change.resolve(primary.read().summary.hit))
+  try {
+    shared.select(shared.old)
+    const timeout = setTimeout(() => change.reject(new Error('runtime change missed')), 5000)
+    try { assert.equal(await change.promise, .4) } finally { clearTimeout(timeout) }
+  } finally { stop() }
+  shared.db.close()
+  renameSync(shared.home, join(profile, 'outside'))
+  symlinkSync(join(profile, 'outside'), shared.home, 'junction')
+  assert.equal(primary.read().summary.hit, null)
+})
 
 test('same-ID revert follows the committed WAL pointer, rebinds the watch, and restores older status values', async t => {
   const f = fixture(t)
@@ -105,6 +153,9 @@ test('a discarded OTLP speed cannot return with a later usage-only snapshot', t 
     observedAtUnixNano: String(BigInt(epoch + ms) * 1000000n), totalInput: 100, cacheRead: 50, tps })
   record(20000, 123)
   assert.deepEqual(f.values(), [.5, .6, 123])
+  assert.equal(f.read().tokens.lagging, true)
+  assert.equal(f.read().tokens.total.input, 200)
+  assert.equal(f.read().tokens.current.cached, 50)
   f.select(f.write(replacement, meta(base)))
   assert.deepEqual(f.values(), [.8, .8, 10])
   record(35000)

@@ -93,6 +93,7 @@ function writeExport(store2, dir, order, value) {
 
 // lib/metrics-core/agy-statusline.mjs
 var count = (n) => Number.isSafeInteger(n) && n >= 0 ? n : null;
+var totals = (input, output) => ({ input: count(input), cached: null, output: count(output) });
 var certainHit = (n) => n.cacheRead === 0 && (n.input > 0 || n.cacheWrite > 0) ? 0 : null;
 var percentage = (n) => Number.isFinite(n) && n >= 0 && n <= 100 ? n : null;
 var safeModel = (id) => typeof id === "string" && id.length <= 160 && !new RegExp("\\p{C}", "u").test(id) ? id : null;
@@ -135,6 +136,7 @@ function readAgySnapshot(store2, cwd, id) {
     schema: 1,
     model: safeModel(saved.model),
     counts: { input: counts.input, output: counts.output, cacheRead: counts.cacheRead, cacheWrite: counts.cacheWrite },
+    total: totals(saved.total?.input, saved.total?.output),
     contextUsedPercent: percentage(saved.contextUsedPercent),
     lastRequestHit: certainHit(counts),
     sessionHit: null,
@@ -162,6 +164,7 @@ function projectAgyStatusLine(input) {
     schema: 1,
     model: safeModel(model),
     counts,
+    total: totals(window.total_input_tokens, window.total_output_tokens),
     contextUsedPercent: capacity > 0 ? percentage(pct) : null,
     // The statusLine contract names the counters but does not specify input/cache overlap.
     // Zero cache reads on a nonempty input is conclusive under either interpretation.

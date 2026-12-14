@@ -1,4 +1,5 @@
 import { host, element as el, choices, definitions, numeric, percent, button } from '../../../lib/panel.mjs'
+import { tokenTable } from './token-table.mjs'
 
 const main = document.getElementById('main'), selection = document.getElementById('selection')
 const filters = document.getElementById('filters')
@@ -37,6 +38,27 @@ function readSelected(fullHistory = false, preferSnapshot = false, pin = false) 
   }, { pin })
 }
 function show(state) { latest = state; draw() }
+function usageTable(state) {
+  const { columns, rows, note } = tokenTable(state)
+  const section = el('section', null, 'token-usage')
+  const table = el('table')
+  table.setAttribute('aria-label', '当前会话 Token 用量')
+  const header = table.createTHead().insertRow()
+  for (const title of columns) {
+    const th = el('th', title)
+    th.scope = 'col'
+    header.append(th)
+  }
+  const body = table.createTBody()
+  for (const [label, now, sum] of rows) {
+    const tr = body.insertRow()
+    const th = el('th', label)
+    th.scope = 'row'
+    tr.append(th, el('td', numeric(now)), el('td', numeric(sum)))
+  }
+  section.append(table, el('small', note))
+  return section
+}
 function draw() {
   const state = latest || {}
   const nextSignature = JSON.stringify([state.scope?.workspaceId, state.scope?.candidates, state.agentId, state.sessions, state.archives, state.scope?.mode, state.scope?.recent, state.session?.id, archive])
@@ -87,7 +109,7 @@ function draw() {
         [state.speedLabel, state.summary.speed ? '≈ ' + numeric(state.summary.speed.tps) : '—']]) {
         const item = el('div', label); item.append(el('strong', value)); numbers.append(item)
       }
-      nodes.push(numbers)
+      nodes.push(numbers, usageTable(state))
       if (state.hitNote) nodes.push(el('small', '* ' + state.hitNote))
       if (state.speedAt != null) nodes.push(el('small', '速度测量于 ' + new Date(state.speedAt).toLocaleString()))
     }
@@ -129,11 +151,12 @@ function draw() {
   const live = liveMatches ? state.estimate : null
   const speed = live ?? result.speed?.tps
   const speedText = speed == null ? '—' : `${live != null || result.speed?.includesWait ? '≈ ' : ''}${numeric(speed)}`
-  for (const [label, value] of [['会话累计命中率', percent(result.hit)],
+  const narrowed = !!model || since !== -Infinity
+  for (const [label, value] of [[narrowed ? '筛选命中率' : !state.complete || result.missing ? '已读命中率' : '会话累计命中率', percent(result.hit)],
     [live != null ? '生成中 TPS' : result.speed?.includesWait ? '回合平均 TPS（含等待）' : result.previous ? '上轮 TPS' : '结算 TPS', speedText]]) {
     const item = el('div', label); item.append(el('strong', value)); numbers.append(item)
   }
-  nodes.push(numbers)
+  nodes.push(numbers, usageTable(state))
   if (!model && state.references?.length) nodes.push(definitions(state.references.map(r =>
     ['上次同模型 · ' + r.model, numeric(r.tps) + ' TPS' + (r.includesWait ? '（含等待）' : '')])))
   if ((state.persisted || state.warning) && !state.archived) nodes.push(button('更新当前会话', () => readSelected()))
@@ -142,9 +165,11 @@ function draw() {
     if (!state.archived) nodes.push(button('读取更多历史（最多 4,000 条）', () => readSelected(true)))
   }
   if (result.missing) nodes.push(el('p', `${result.missing} 个已结束步骤未上报用量，未计入。`, 'quiet'))
+  if (narrowed) nodes.push(el('h2', '筛选范围明细'))
   nodes.push(definitions([
-    ['未缓存输入', numeric(result.totals.input)], ['缓存读取', numeric(result.totals.read)],
-    ['缓存写入', numeric(result.totals.write)], ['输出', numeric(result.totals.output)],
+    ['未缓存输入', numeric(result.totals.input)],
+    ...(narrowed ? [['缓存读取', numeric(result.totals.read)]] : []),
+    ['缓存写入', numeric(result.totals.write)], ['非推理输出', numeric(result.totals.output)],
     ['推理', numeric(result.totals.reasoning)], ['已知调用', numeric(result.counted)],
     [result.previous ? '上轮结算命中率' : '结算回合命中率', percent(result.turnHit)],
     ['最近调用命中率', percent(result.lastHit)],

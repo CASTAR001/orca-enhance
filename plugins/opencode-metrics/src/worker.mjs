@@ -66,7 +66,7 @@ export function startMetrics(orca, { clientFactory = createClient, locate = exec
     if (!scope.directory || !agents.some(a => a.agent === 'antigravity' && !a.sessionId && !a.terminalId)) return scope
     return scopeFrom(ctx, workspaces, await native.restoreRoster(ctx.workspaceId, agents), metricsHarness)
   }
-  const readExport = (source, id, force) => native.reading(source, id, exportedReading(source, id), force)
+  const readExport = (source, id, force, panelSignal) => native.reading(source, id, exportedReading(source, id), force, panelSignal)
   const follow = followChat(orca, { bar, checkpoints, background, read,
     makeScope, readExport, observeScope: native.observe, agyChatFor: native.chatFor, onReceipt: receiptChanged,
     notify: () => orca.panels.post('focus-changed', {}) })
@@ -83,9 +83,11 @@ export function startMetrics(orca, { clientFactory = createClient, locate = exec
     const model = data.summary.models.includes(filter?.model) ? filter.model : ''
     const since = Number.isFinite(filter?.since) ? filter.since : -Infinity
     let rows = existingRows
-    if ((model || Number.isFinite(since)) && data.persisted && !rows && data.canFilter) {
+    const legacy = !Object.hasOwn(data.summary, 'lastUsage')
+    if ((legacy || model || Number.isFinite(since)) && data.persisted && !rows && data.canFilter) {
       rows = (await checkpoints.seed(source, data.session.id))?.rows
     }
+    if (legacy && rows) data.summary = summarize(rows, { running: data.running, complete: data.complete })
     return { ...data, hasData: true, barBound: bar.matches(source, data.session.id), filtered: rows && summarize(rows, { model, since, running: data.running, complete: data.complete }) }
   }
   async function sample(signal, fullHistory, localOnly, archive, filter, choice, pinChoice, forceRead, expectedWorkspace) {
@@ -172,7 +174,7 @@ export function startMetrics(orca, { clientFactory = createClient, locate = exec
       if (!id) return { scope, agentId: agent.id, pendingSession: true }
       if (wantsPin) await pinSelected()
       signal.throwIfAborted()
-      const data = await readExport(source, id, forceRead)
+      const data = await readExport(source, id, forceRead, signal)
       signal.throwIfAborted()
       await bar.update(source, id, data)
       signal.throwIfAborted()

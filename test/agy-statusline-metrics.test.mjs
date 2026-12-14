@@ -41,12 +41,15 @@ test('use only attributed statusLine snapshots and keep missing rates distinct f
 
 test('keep only numeric observations bound to the specific directory and conversation', () => {
   const a = payload('session-A'), b = payload('session-B', 32)
+  a.context_window.total_input_tokens = 700
+  a.context_window.total_output_tokens = 91
   assert.ok(captureAgyStatusLine(store, a, 100))
   assert.ok(captureAgyStatusLine(store, b, 101))
   assert.equal(captureAgyStatusLine(store, a, 110), false)
   assert.equal(captureAgyStatusLine(store, payload('session-A', 50), 99), false)
   const restored = readAgySnapshot(store, cwd, 'session-A')
   assert.equal(restored.counts.cacheRead, 21)
+  assert.deepEqual(restored.total, { input:700, cached:null, output:91 })
   assert.equal(readAgySnapshot(store, cwd, 'session-B').counts.cacheRead, 32)
   assert.equal(readAgySnapshot(store, '/other', 'session-A'), null)
   assert.doesNotMatch(JSON.stringify(restored), /private@example|never\/read|personal detail|isolated\/project|session-A/)

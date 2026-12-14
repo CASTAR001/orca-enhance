@@ -33,14 +33,21 @@ export function exportedReading(scope, id) {
     else if (row.tpsObservedAt <= revertedAt) row = { ...row, tps: null, tpsObservedAt: null }
   }
   if (local?.observedAt && (!row || local.observedAt >= row.observedAt)) {
-    row = { ...row, observedAt: local.observedAt, lastRequestHit: local.lastRequestHit }
+    row = { ...row, observedAt: local.observedAt, lastRequestHit: local.lastRequestHit, current: local.current }
   }
   // Keep the response-level meter when it covers this same turn.
   if (local?.tps && (!row?.tps || local.tpsStartedAt > row.tpsObservedAt)) {
     row = { ...row, tps: local.tps, tpsObservedAt: local.tpsObservedAt, tpsBasis: local.tpsBasis }
   }
   if (!row) return { ...empty, note: codex ? '尚未取得本对话的用量记录，可在请求完成后刷新。' : '等待这条 AGY 对话的终端状态行采样。' }
-  return { ...empty, sessionHit: local?.sessionHit, at: Math.max(row.observedAt || 0, row.tpsObservedAt || 0), speedAt: row.tpsObservedAt,
+  // The exported request may arrive before the next authoritative local total.
+  // Do not add the request ourselves. The next receipt can already include it.
+  const tokens = codex ? { current: row.current, total: local?.total,
+    lagging: !!local?.total && local.observedAt < row.observedAt } : {
+    current: { input: row.counts.input, cached: row.counts.cacheRead, output: row.counts.output },
+    total: row.total, source: 'statusLine'
+  }
+  return { ...empty, tokens, sessionHit: local?.sessionHit, at: Math.max(row.observedAt || 0, row.tpsObservedAt || 0), speedAt: row.tpsObservedAt,
     speedLabel: !codex ? '上次工作区间 TPS' : ({
       'turn-average': '上个回合平均 TPS（含等待）', 'turn-progress': '本回合平均 TPS（截至最近请求，含等待）',
       'request-interval': '最近两笔用量之间的 TPS（含等待）', 'first-output-window': '上次首笔输出至结束 TPS'

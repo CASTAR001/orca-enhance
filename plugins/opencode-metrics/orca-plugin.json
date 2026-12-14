@@ -2,12 +2,12 @@
   "manifestVersion": 2,
   "id": "opencode-metrics",
   "name": "会话缓存与速度",
-  "version": "0.7.5",
-  "description": "跟随本地 OpenCode、Codex 和 AGY 会话，支持手动固定。点击底栏刷新，再点打开监控。Codex 可用本地用量估速，原生 AGY 可按已完成回复估速，并显示 Gemini 最近回复的缓存命中率。",
+  "version": "0.8.0",
+  "description": "跟随本地 OpenCode、Codex 和 AGY 会话，支持手动固定。点击底栏刷新，再点打开监控。右栏对照最近一次与会话累计的输入、缓存命中和输出 Token，缺报时标注范围。",
   "license": "MIT",
   "execution": "trusted-worker",
   "main": "worker.mjs",
-  "engines": { "orca": ">=1.4.287" },
+  "engines": { "orca": ">=1.4.300" },
   "pluginApi": 1,
   "capabilities": [
     { "kind": "workspace:read" },
@@ -18,7 +18,7 @@
   "contributes": {
     "panels": [{ "id": "metrics", "title": "缓存与速度", "icon": "gauge", "entry": "index.html" }],
     "commands": [{ "id": "metrics.click", "title": "刷新底栏，再点打开监控", "when": "global" }, { "id": "metrics.open", "title": "打开并刷新缓存与速度", "when": "global" }],
-    "statusBarItems": [{ "id": "metrics", "command": "metrics.click" }],
+    "statusBarItems": [{ "id": "metrics", "command": "metrics.click", "alignment": "left" }],
     "events": [{ "on": "workspace.changed" }, { "on": "agent.status.changed" }],
     "settings": [{
       "key": "cliPath", "title": "OpenCode CLI 路径", "type": "string", "default": "", "maxLength": 1024,

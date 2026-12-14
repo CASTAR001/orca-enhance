@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { runDesktopCli } from '../../../lib/open-plugin-panel.mjs'
 import { sessionKey, statusWorkspaceIds } from '../../../lib/metrics-core/identity.mjs'
-import { listedNativeAgy, readLocalAgyUsage } from '../../../lib/metrics-core/agy-local-usage.mjs'
+import { listedNativeAgy, readLocalAgyUsage, readAgyPanelUsage } from '../../../lib/metrics-core/agy-local-usage.mjs'
 import { streamingSpeed } from '../../../session-metrics/src/sampling.js'
 
 const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i
@@ -138,7 +138,7 @@ export function createNativeAgy({ storage, host }, publish, cli = query) {
     const matches = [...panes.values()].filter(pane => pane.id === id && pane.workspaces.includes(workspace))
     return matches.length === 1 ? matches[0].chat : undefined
   }
-  async function reading(source, id, receipt, force) {
+  async function reading(source, id, receipt, force, panelSignal) {
     if (source.harness !== 'antigravity') return receipt
     const t = currentTurn(source, id)
     if (source.workspaceId === scope?.workspaceId && candidate(id)) await settle(source, t, force)
@@ -146,11 +146,16 @@ export function createNativeAgy({ storage, host }, publish, cli = query) {
     try { row = JSON.parse(await storage.get(storageKey(source, id))) } catch { /* No verified native sample yet. */ }
     const nativeChat = source.workspaceId === scope?.workspaceId && source.directory === scope?.directory && candidate(id)
     // Read after async speed lookups so a delayed completion cannot replay an older cache sample.
-    const usage = nativeChat && readLocalAgyUsage(id, undefined, chatFor(source.workspaceId, id))
+    const chat = nativeChat && chatFor(source.workspaceId, id)
+    const detail = nativeChat && panelSignal && await readAgyPanelUsage(id, panelSignal, chat)
+    panelSignal?.throwIfAborted()
+    const usage = detail || (nativeChat && readLocalAgyUsage(id, undefined, chat))
     const ownSpeed = Number.isFinite(row?.tps) && row.tps > 0 && Number.isFinite(row.at) && row.at > 0 &&
       (!receipt.summary.speed || row.at > receipt.speedAt)
     const at = Math.max(usage?.at || 0, ownSpeed ? row.at : 0, receipt.at)
     return { ...receipt, at, readAt: Date.now(),
+      tokens: usage ? detail?.tokens : receipt.tokens,
+      sessionHit: usage ? detail?.sessionHit : receipt.sessionHit,
       note: at ? undefined : '等待原生 AGY 完成一轮文字回复，或接收终端状态行采样。',
       hitLabel: usage ? '最近回复命中率' : undefined,
       hitNote: usage?.hit === 0 ? 'AGY 记录为 0，可能是零命中，也可能是模型未上报。' : undefined,

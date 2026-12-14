@@ -90,7 +90,7 @@ export function modelReferences(rows, complete) {
 export function summarize(rows, { model = '', since = -Infinity, until = Infinity, running = false, complete = true } = {}) {
   const totals = { input: 0, read: 0, write: 0, output: 0, reasoning: 0 }
   const models = new Set()
-  let latestModel
+  let latestModel, lastUsage
   let missing = 0
   let compactionTokens = 0
   let counted = 0
@@ -103,6 +103,7 @@ export function summarize(rows, { model = '', since = -Infinity, until = Infinit
     models.add(row.model)
     if (row.type === 'assistant') latestModel = row.model
     if (!included(row)) continue
+    if (row.type === 'assistant' && (row.ended || row.usage)) lastUsage = row.usage ?? null
     if (row.type === 'assistant' && row.first >= row.created) ttft = row.first - row.created
     if (!row.usage) {
       if (row.ended) missing++
@@ -141,7 +142,7 @@ export function summarize(rows, { model = '', since = -Infinity, until = Infinit
   }
   const usage = { uncachedInput: totals.input, cacheRead: totals.read, cacheWrite: totals.write,
     totalInput: inputTotal, output: totals.output, reasoning: totals.reasoning }
-  return { totals, usage, inputTotal, hit: inputTotal ? totals.read / inputTotal : undefined, missing, counted,
+  return { totals, usage, lastUsage: lastUsage ?? null, inputTotal, hit: inputTotal ? totals.read / inputTotal : undefined, missing, counted,
     compactionTokens, models: [...models].sort(), latestModel, speed, turnHit, previous: !!turn?.previous,
     lastHit, hitChange, ttft, average: elapsed ? generated * 1000 / elapsed : undefined, recentRates }
 }

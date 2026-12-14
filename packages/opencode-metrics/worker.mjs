@@ -1,7 +1,7 @@
 // lib/metrics-core/codex-local-usage.mjs
-import { closeSync as closeSync2, constants as constants2, fstatSync, lstatSync as lstatSync3, openSync as openSync2, readSync as readSync2 } from "node:fs";
+import { closeSync as closeSync2, constants as constants2, fstatSync, lstatSync as lstatSync3, openSync as openSync2, readSync as readSync2, realpathSync as realpathSync2 } from "node:fs";
 import { homedir } from "node:os";
-import { join as join3, toNamespacedPath as toNamespacedPath2 } from "node:path";
+import { isAbsolute as isAbsolute2, join as join3, toNamespacedPath as toNamespacedPath2 } from "node:path";
 
 // lib/metrics-core/codex-rollout.mjs
 import { closeSync, constants, lstatSync as lstatSync2, openSync, readSync } from "node:fs";
@@ -142,14 +142,15 @@ function currentRollout(home, id) {
     const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
     db = new DatabaseSync(source, { readOnly: true, allowExtension: false });
     db.exec("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=20");
-    const row = db.prepare("SELECT rollout_path FROM threads WHERE id = ? AND archived = 0").get(id);
+    const row = db.prepare("SELECT rollout_path, archived FROM threads WHERE id = ?").get(id);
     const path = row?.rollout_path;
     if (closedWal) {
       const after = statOf(index);
       if (!after || stat.ino !== after.ino || stat.mtimeMs !== after.mtimeMs || statOf(index + "-wal") || statOf(index + "-journal"))
         return { ...unavailable, retry: true };
     }
-    if (typeof path !== "string" || !isAbsolute(path)) return unavailable;
+    if (!row) return { ...unavailable, missing: true };
+    if (row.archived !== 0 || typeof path !== "string" || !isAbsolute(path)) return unavailable;
     const name = relative2(toNamespacedPath(join2(home, "sessions")), toNamespacedPath(path)).split(sep).join("/");
     const match = /^(\d{4})\/(\d{2})\/(\d{2})\/rollout-\1-\2-\3T\d{2}-\d{2}-\d{2}-([a-f0-9-]+)(?:_([a-f0-9-]+))?\.jsonl$/.exec(name);
     if (!match || match[4] !== id || match[5] && !v7.test(match[5])) return unavailable;
@@ -166,7 +167,14 @@ var tailLimit = 1024 * 1024;
 var cache = /* @__PURE__ */ new Map();
 var eventPrefix = /^\s*\{\s*"timestamp"\s*:\s*"[^"]+"\s*,\s*(?:"ordinal"\s*:\s*\d+\s*,\s*)?"type"\s*:\s*"event_msg"\s*,\s*"payload"\s*:\s*\{\s*"type"\s*:\s*"(token_count|task_started|task_complete|turn_aborted)"/;
 var cwdField = /,"cwd":("(?:[^"\\]|\\.)*")/;
-var codexHome = () => process.env.CODEX_HOME || join3(homedir(), ".codex");
+function codexHome() {
+  const root = process.env.CODEX_HOME || join3(homedir(), ".codex");
+  try {
+    return isAbsolute2(root) ? realpathSync2(root) : root;
+  } catch {
+    return root;
+  }
+}
 function bytes(fd, pos, length) {
   const buf = Buffer.allocUnsafe(length);
   return buf.subarray(0, readSync2(fd, buf, 0, length, pos));
@@ -195,7 +203,20 @@ function speed(output, ms, at, basis) {
 function applyUsage(state, info, at) {
   const last = info?.last_token_usage, total = info?.total_token_usage;
   const hit = fraction(last);
-  if (hit !== null) state.usage = { lastRequestHit: hit, sessionHit: fraction(total), observedAt: at };
+  if (hit !== null) {
+    const counts = (usage) => ({
+      input: usage.input_tokens,
+      cached: usage.cached_input_tokens,
+      output: Number.isSafeInteger(usage.output_tokens) && usage.output_tokens >= 0 ? usage.output_tokens : null
+    });
+    state.usage = {
+      lastRequestHit: hit,
+      sessionHit: fraction(total),
+      observedAt: at,
+      current: counts(last),
+      total: fraction(total) === null ? null : counts(total)
+    };
+  }
   const output = total?.output_tokens, step = last?.output_tokens;
   if (!Number.isSafeInteger(output) || !Number.isSafeInteger(step) || step < 0 || step > output) return;
   const before = state.total;
@@ -343,33 +364,65 @@ function readReceipt(head, id, directory, home) {
   }
   return { unavailable: head.unavailable, revertedAt: head.revertedAt };
 }
-function codexReceipt(id, directory, home = codexHome()) {
-  return readReceipt(currentRollout(home, id), id, directory, home);
+function sourceFor(id, explicitHome) {
+  const home = explicitHome ?? codexHome();
+  const head = currentRollout(home, id);
+  const profile = process.env.ORCA_USER_DATA_PATH;
+  const primary = { home, head };
+  if (explicitHome || !profile || !isAbsolute2(profile) || !(head.missing || head.legacyOnly)) return primary;
+  const shared = join3(profile, "codex-runtime-home", "home");
+  try {
+    if (home === shared || !lstatSync3(shared, { throwIfNoEntry: false })?.isDirectory() || !insideHome(shared, profile)) return primary;
+    if (head.legacyOnly && head.files.some((file) => lstatSync3(file, { throwIfNoEntry: false }))) return primary;
+    const managed = currentRollout(shared, id);
+    if (!managed.legacyOnly && !managed.missing) return { home: shared, head: managed };
+  } catch {
+  }
+  return primary;
 }
-function watchLocalCodexUsage(id, directory, onChange, home = codexHome()) {
-  let head, retries = 0;
-  return watchLocalEntries((schedule) => {
-    head = currentRollout(home, id);
-    if (!head.retry) retries = 0;
-    else if (retries++ < 3) schedule();
-    return [...head.files, ...head.signals || []];
-  }, home, () => onChange(readReceipt(head, id, directory, home)));
+function codexReceipt(id, directory, explicitHome) {
+  const { home, head } = sourceFor(id, explicitHome);
+  return readReceipt(head, id, directory, home);
+}
+function watchLocalCodexUsage(id, directory, onChange, explicitHome) {
+  let stop2;
+  function bind(source) {
+    const { home } = source;
+    let initial = true, retries = 0;
+    stop2 = watchLocalEntries((schedule) => {
+      if (!initial) source = sourceFor(id, explicitHome);
+      initial = false;
+      if (source.home !== home) return [];
+      const head = source.head;
+      if (!head.retry) retries = 0;
+      else if (retries++ < 3) schedule();
+      return [...head.files, ...head.signals || []];
+    }, home, () => {
+      if (source.home !== home) {
+        stop2();
+        bind(source);
+      }
+      onChange(readReceipt(source.head, id, directory, source.home));
+    });
+  }
+  bind(sourceFor(id, explicitHome));
+  return () => stop2();
 }
 
 // plugins/opencode-metrics/src/exports.mjs
 import { watch as watch2 } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
-import { basename as basename2, isAbsolute as isAbsolute4 } from "node:path";
+import { basename as basename2, isAbsolute as isAbsolute5 } from "node:path";
 
 // lib/metrics-core/export-store.mjs
 import { createHash, randomUUID } from "node:crypto";
 import { lstatSync as lstatSync4, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { isAbsolute as isAbsolute2, join as join4, posix, win32 as win322 } from "node:path";
+import { isAbsolute as isAbsolute3, join as join4, posix, win32 as win322 } from "node:path";
 var codexThreadId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 var sessionId = (id) => typeof id === "string" && /^[a-zA-Z0-9_-]{1,180}$/.test(id);
 var snapshotName = /^(?:\d{16}|\d{20})-[a-f0-9-]{36}\.json$/;
 function snapshotDirectory(store, harness, cwd, id) {
-  if (!isAbsolute2(store)) throw Error("Use an absolute path to a private metrics directory.");
+  if (!isAbsolute3(store)) throw Error("Use an absolute path to a private metrics directory.");
   if (harness === "codex") {
     if (typeof id !== "string" || !codexThreadId.test(id)) return;
     return join4(store, createHash("sha256").update(JSON.stringify(["codex", id.toLowerCase()])).digest("hex"));
@@ -415,7 +468,7 @@ function readExport(store, dir) {
   return null;
 }
 function prepareExportStore(store) {
-  if (!isAbsolute2(store)) throw Error("Use an absolute path to a private metrics directory.");
+  if (!isAbsolute3(store)) throw Error("Use an absolute path to a private metrics directory.");
   mkdirSync(store, { recursive: true, mode: 448 });
   if (!privateDirectory(store)) throw Error("Use a dedicated private metrics directory.");
 }
@@ -447,7 +500,7 @@ function writeExport(store, dir, order, value) {
 import { createHash as createHash2 } from "node:crypto";
 import { closeSync as closeSync3, constants as constants3, fstatSync as fstatSync2, lstatSync as lstatSync5, openSync as openSync3, readSync as readSync3 } from "node:fs";
 import { homedir as homedir2 } from "node:os";
-import { isAbsolute as isAbsolute3, join as join5, relative as relative3 } from "node:path";
+import { isAbsolute as isAbsolute4, join as join5, relative as relative3 } from "node:path";
 var uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 var tailLimit2 = 1024 * 1024;
 var lastRead;
@@ -457,12 +510,12 @@ function listedNativeAgy(scope, id) {
   return rows.length === 1 && !rows[0].terminalId;
 }
 function transcripts(id, home, chat, profile) {
-  if (typeof id !== "string" || !uuid.test(id) || !isAbsolute3(home)) return {};
+  if (typeof id !== "string" || !uuid.test(id) || !isAbsolute4(home)) return {};
   const tail = join5("brain", id, ".system_generated", "logs", "transcript.jsonl");
   const legacy = join5(home, ".gemini", "antigravity-cli", tail);
-  if (!profile || !isAbsolute3(profile)) return { legacy };
+  if (!profile || !isAbsolute4(profile)) return { legacy };
   const gemini = join5(home, ".gemini");
-  const crossVolume = isAbsolute3(relative3(gemini, profile));
+  const crossVolume = isAbsolute4(relative3(gemini, profile));
   const slots = crossVolume ? join5(gemini, "sessions") : join5(profile, "agy-sessions");
   const slotRoot = crossVolume ? home : profile;
   const slot = typeof chat === "string" && uuid.test(chat) ? join5(slots, createHash2("sha256").update(chat).digest("hex").slice(0, 32), tail) : void 0;
@@ -473,6 +526,31 @@ function transcripts(id, home, chat, profile) {
     return {};
   }
 }
+var valid = (n) => Number.isSafeInteger(n) && n >= 0;
+function accounting(prefix) {
+  const stop2 = /,\s*"(?:content|tool_calls|tool_results|thinking|attachments)"\s*:/.exec(prefix);
+  let row;
+  try {
+    row = JSON.parse(stop2 ? prefix.slice(0, stop2.index) + "}" : prefix);
+  } catch {
+    return;
+  }
+  if (!row || typeof row.type !== "string") return;
+  if (row.type !== "PLANNER_RESPONSE" || row.source !== "MODEL" || row.status !== "DONE") return null;
+  const at = Date.parse(row.created_at);
+  if (!Number.isFinite(at) || at <= 0) return;
+  const gemini = typeof row.model === "string" && /^gemini-[\w.-]+$/i.test(row.model);
+  const cached = gemini && valid(row.cache_read_tokens) ? row.cache_read_tokens : null;
+  const input = cached !== null && valid(row.input_tokens) && valid(row.input_tokens + cached) ? row.input_tokens + cached : null;
+  return {
+    at,
+    hit: input > 0 ? cached / input : null,
+    step: row.step_index,
+    input,
+    cached,
+    output: gemini && valid(row.output_tokens) ? row.output_tokens : null
+  };
+}
 function lastReply(bytes2, start) {
   let end = bytes2.lastIndexOf(10);
   while (end > 0) {
@@ -481,19 +559,82 @@ function lastReply(bytes2, start) {
     const prefix = bytes2.subarray(prev + 1, Math.min(end, prev + 1 + 4096)).toString("utf8");
     end = prev;
     if (!prefix.trim()) continue;
-    const content = /,\s*"content"\s*:/.exec(prefix);
-    let row;
-    try {
-      row = JSON.parse(content ? prefix.slice(0, content.index) + "}" : prefix);
-    } catch {
-      return;
+    const row = accounting(prefix);
+    if (row !== null) return row && { at: row.at, hit: row.hit };
+  }
+}
+var lastPanel;
+async function readAgyPanelUsage(id, signal, chat, home = homedir2(), profile = process.env.ORCA_USER_DATA_PATH) {
+  const { legacy, slot, slotRoot } = transcripts(id, home, chat, profile);
+  const path = legacy || slot;
+  if (!path) return;
+  let fd;
+  try {
+    let consume = function() {
+      const prefix = header.toString("utf8", 0, used);
+      if (!prefix.trim()) return;
+      const row = accounting(prefix);
+      if (row === null) return;
+      if (!row) {
+        partial = true;
+        return;
+      }
+      if (valid(row.step)) {
+        if (row.step <= step) {
+          partial = true;
+          return;
+        }
+        step = row.step;
+      }
+      latest = row;
+      for (const k of Object.keys(total)) {
+        total[k] = valid(total[k]) && valid(row[k]) && valid(total[k] + row[k]) ? total[k] + row[k] : null;
+      }
+    };
+    signal.throwIfAborted();
+    if (!insideHome(path, legacy ? home : slotRoot)) return;
+    fd = openSync3(path, constants3.O_RDONLY | (constants3.O_NOFOLLOW || 0) | (constants3.O_NONBLOCK || 0));
+    const stat = fstatSync2(fd);
+    if (!stat.isFile() || stat.nlink !== 1 || !stat.size) return;
+    const key = (s) => JSON.stringify([path, s.dev, s.ino, s.size, s.ctimeMs, s.mtimeMs, s.nlink]);
+    const version = key(stat);
+    if (lastPanel?.version === version) return lastPanel.sample;
+    const start = Math.max(0, stat.size - 64 * tailLimit2);
+    const buf = Buffer.allocUnsafe(Math.min(stat.size, 256 * 1024));
+    const header = Buffer.allocUnsafe(4096);
+    let used = 0, skipping = start > 0, partial = skipping, latest, step = -1;
+    const total = { input: 0, cached: 0, output: 0 };
+    for (let pos = start; pos < stat.size; ) {
+      signal.throwIfAborted();
+      const n = readSync3(fd, buf, 0, Math.min(buf.length, stat.size - pos), pos);
+      if (!n) return;
+      const block = buf.subarray(0, n);
+      for (let i = 0; i < n; ) {
+        const end = block.indexOf(10, i);
+        if (!skipping && used < header.length) used += block.copy(header, used, i, end < 0 ? n : end);
+        if (end < 0) break;
+        if (!skipping) consume();
+        used = 0;
+        skipping = false;
+        i = end + 1;
+      }
+      pos += n;
+      if (pos < stat.size) await new Promise((resolve) => setImmediate(resolve));
     }
-    if (row.type !== "PLANNER_RESPONSE" || row.source !== "MODEL" || row.status !== "DONE") continue;
-    const at = Date.parse(row.created_at);
-    if (!Number.isFinite(at) || at <= 0) return;
-    const input = row.input_tokens, cached = row.cache_read_tokens, total = input + cached;
-    const known = typeof row.model === "string" && /^gemini-[\w.-]+$/i.test(row.model) && Number.isSafeInteger(input) && input >= 0 && Number.isSafeInteger(cached) && cached >= 0 && Number.isSafeInteger(total) && total > 0;
-    return { at, hit: known ? cached / total : null };
+    if (!latest || key(fstatSync2(fd)) !== version) return;
+    const { at, hit, input, cached, output } = latest;
+    const sample = {
+      at,
+      hit,
+      tokens: { current: { input, cached, output }, total, partial, source: "gemini" },
+      sessionHit: !partial && total.input > 0 && valid(total.cached) ? total.cached / total.input : null
+    };
+    lastPanel = { version, sample };
+    return sample;
+  } catch {
+    signal.throwIfAborted();
+  } finally {
+    if (fd !== void 0) closeSync3(fd);
   }
 }
 function readLocalAgyUsage(id, home = homedir2(), chat, profile = process.env.ORCA_USER_DATA_PATH) {
@@ -530,6 +671,7 @@ function watchLocalAgyUsage(id, onChange, home = homedir2(), chat, profile = pro
 
 // lib/metrics-core/agy-statusline.mjs
 var count = (n) => Number.isSafeInteger(n) && n >= 0 ? n : null;
+var totals = (input, output) => ({ input: count(input), cached: null, output: count(output) });
 var certainHit = (n) => n.cacheRead === 0 && (n.input > 0 || n.cacheWrite > 0) ? 0 : null;
 var percentage = (n) => Number.isFinite(n) && n >= 0 && n <= 100 ? n : null;
 var safeModel = (id) => typeof id === "string" && id.length <= 160 && !new RegExp("\\p{C}", "u").test(id) ? id : null;
@@ -551,6 +693,7 @@ function readAgySnapshot(store, cwd, id) {
     schema: 1,
     model: safeModel(saved.model),
     counts: { input: counts.input, output: counts.output, cacheRead: counts.cacheRead, cacheWrite: counts.cacheWrite },
+    total: totals(saved.total?.input, saved.total?.output),
     contextUsedPercent: percentage(saved.contextUsedPercent),
     lastRequestHit: certainHit(counts),
     sessionHit: null,
@@ -724,6 +867,7 @@ function readCodexSnapshot(store, id) {
     order: saved.order,
     observedAt,
     lastRequestHit: saved.totalInput ? saved.cacheRead / saved.totalInput : null,
+    current: { input: saved.totalInput, cached: saved.cacheRead, output: count2(saved.totalOutput) },
     tpsBasis: speed2 && saved.tpsBasis === "first-output-window" ? "first-output-window" : "response-window",
     tps: speed2 ? saved.tps : null,
     tpsObservedAt: speed2 ? saved.tpsObservedAt : null
@@ -740,6 +884,7 @@ function captureCodexSnapshot(store, sample) {
     order,
     totalInput: sample.totalInput,
     cacheRead: sample.cacheRead,
+    totalOutput: count2(sample.totalOutput),
     tps: sample.tps ?? previous?.tps ?? null,
     tpsBasis: sample.tpsBasis ?? previous?.tpsBasis,
     tpsObservedAt: sample.tps != null ? sample.tpsObservedAt ?? at : previous?.tpsObservedAt ?? null
@@ -815,10 +960,10 @@ function exportedReading(scope, id) {
   const { sample: local, revertedAt, unavailable } = codex ? codexReceipt(id, scope.directory) : {};
   if (unavailable) return { ...empty, note: "\u6682\u65F6\u65E0\u6CD5\u6838\u5B9E\u8FD9\u6761 Codex \u5BF9\u8BDD\u7684\u5F53\u524D\u8BB0\u5F55\u3002" };
   if (revertedAt && !local && !store) return { ...empty, note: "\u56DE\u9000\u540E\u6682\u65E0\u53EF\u7528\u8BFB\u6570\uFF0C\u7B49\u5F85\u4E0B\u4E00\u6B21\u8BF7\u6C42\u3002" };
-  if (!local && (!store || !isAbsolute4(store))) return { ...empty, note: scope.harness === "codex" ? "\u5C1A\u672A\u627E\u5230\u672C\u5BF9\u8BDD\u7684 Codex \u7528\u91CF\u8BB0\u5F55\uFF0C\u53EF\u5728\u8BF7\u6C42\u5B8C\u6210\u540E\u5237\u65B0\u3002" : "\u8BF7\u5728\u63D2\u4EF6\u8BBE\u7F6E\u4E2D\u6307\u5B9A\u91C7\u96C6\u5668\u7684\u79C1\u6709\u6307\u6807\u76EE\u5F55\u3002" };
+  if (!local && (!store || !isAbsolute5(store))) return { ...empty, note: scope.harness === "codex" ? "\u5C1A\u672A\u627E\u5230\u672C\u5BF9\u8BDD\u7684 Codex \u7528\u91CF\u8BB0\u5F55\uFF0C\u53EF\u5728\u8BF7\u6C42\u5B8C\u6210\u540E\u5237\u65B0\u3002" : "\u8BF7\u5728\u63D2\u4EF6\u8BBE\u7F6E\u4E2D\u6307\u5B9A\u91C7\u96C6\u5668\u7684\u79C1\u6709\u6307\u6807\u76EE\u5F55\u3002" };
   let row;
   try {
-    if (store && isAbsolute4(store)) row = codex ? readCodexSnapshot(store, id) : readAgySnapshot(store, scope.directory, id);
+    if (store && isAbsolute5(store)) row = codex ? readCodexSnapshot(store, id) : readAgySnapshot(store, scope.directory, id);
   } catch {
     if (!local) return { ...empty, note: "\u6682\u65F6\u65E0\u6CD5\u8BFB\u53D6\u6307\u6807\u76EE\u5F55\u3002" };
   }
@@ -827,14 +972,24 @@ function exportedReading(scope, id) {
     else if (row.tpsObservedAt <= revertedAt) row = { ...row, tps: null, tpsObservedAt: null };
   }
   if (local?.observedAt && (!row || local.observedAt >= row.observedAt)) {
-    row = { ...row, observedAt: local.observedAt, lastRequestHit: local.lastRequestHit };
+    row = { ...row, observedAt: local.observedAt, lastRequestHit: local.lastRequestHit, current: local.current };
   }
   if (local?.tps && (!row?.tps || local.tpsStartedAt > row.tpsObservedAt)) {
     row = { ...row, tps: local.tps, tpsObservedAt: local.tpsObservedAt, tpsBasis: local.tpsBasis };
   }
   if (!row) return { ...empty, note: codex ? "\u5C1A\u672A\u53D6\u5F97\u672C\u5BF9\u8BDD\u7684\u7528\u91CF\u8BB0\u5F55\uFF0C\u53EF\u5728\u8BF7\u6C42\u5B8C\u6210\u540E\u5237\u65B0\u3002" : "\u7B49\u5F85\u8FD9\u6761 AGY \u5BF9\u8BDD\u7684\u7EC8\u7AEF\u72B6\u6001\u884C\u91C7\u6837\u3002" };
+  const tokens = codex ? {
+    current: row.current,
+    total: local?.total,
+    lagging: !!local?.total && local.observedAt < row.observedAt
+  } : {
+    current: { input: row.counts.input, cached: row.counts.cacheRead, output: row.counts.output },
+    total: row.total,
+    source: "statusLine"
+  };
   return {
     ...empty,
+    tokens,
     sessionHit: local?.sessionHit,
     at: Math.max(row.observedAt || 0, row.tpsObservedAt || 0),
     speedAt: row.tpsObservedAt,
@@ -865,7 +1020,7 @@ function watchExport(scope, id, onChange) {
 }
 function watchReceipt(scope, id, onChange) {
   const store = scope.metricsDirectory;
-  if (!store || !isAbsolute4(store)) return () => {
+  if (!store || !isAbsolute5(store)) return () => {
   };
   const dir = snapshotDirectory(store, scope.harness, scope.directory, id);
   if (!dir) return () => {
@@ -940,7 +1095,7 @@ function manageCodexReceiver(orca) {
       current = key;
       issue = void 0;
       if (!port || stopped) return;
-      if (!Number.isInteger(port) || port < 1024 || port > 65535 || !store || !isAbsolute4(store)) {
+      if (!Number.isInteger(port) || port < 1024 || port > 65535 || !store || !isAbsolute5(store)) {
         issue = "\u8BF7\u6838\u5BF9 Codex \u9065\u6D4B\u7AEF\u53E3\u548C\u79C1\u6709\u6307\u6807\u76EE\u5F55\u3002";
         return;
       }
@@ -1035,23 +1190,23 @@ function createNativeAgy({ storage, host }, publish, cli = query) {
     const signal = stop2.signal;
     const listed = await cli(["list", "--worktree", "id:" + t.rawWorkspace, "--state", "done"], signal);
     const rows = listed?.agents?.filter((row) => row.worktreeId === t.rawWorkspace && (!row.hostId || row.hostId === "local") && row.kind === "chat" && row.agent === "antigravity" && row.paneKey === t.pane && uuid2.test(row.orcaSessionId));
-    if (rows?.length !== 1 || !valid()) return;
+    if (rows?.length !== 1 || !valid2()) return;
     const id = rows[0].orcaSessionId;
     const page = await cli(["read", "orca_session_id:" + id, "--limit", "1"], signal);
     const entry = page?.entries?.[0];
-    if (!valid() || page?.orcaSessionId !== id || page.kind !== "chat" || page.agent !== "antigravity" || page.source !== "chat" || page.state !== "done" || page.entries?.length !== 1 || entry?.kind !== "message" || entry.role !== "assistant" || entry.shortened || typeof entry.text !== "string") return;
+    if (!valid2() || page?.orcaSessionId !== id || page.kind !== "chat" || page.agent !== "antigravity" || page.source !== "chat" || page.state !== "done" || page.entries?.length !== 1 || entry?.kind !== "message" || entry.role !== "assistant" || entry.shortened || typeof entry.text !== "string") return;
     const roster = await host.call("agents.list", { workspaceId: source.workspaceId }, { signal });
     const matches = roster.agents.filter((a) => a.agent === "antigravity" && a.sessionId === t.id);
-    if (matches.length !== 1 || matches[0].terminalId || matches[0].state !== "done" || matches[0].stateStartedAt !== t.end || !valid()) return;
+    if (matches.length !== 1 || matches[0].terminalId || matches[0].state !== "done" || matches[0].stateStartedAt !== t.end || !valid2()) return;
     const tps = streamingSpeed(entry.text.length, t.start, void 0, t.end);
     if (!Number.isFinite(tps)) return;
     const value = { at: t.end, tps };
     if (t.value?.at !== value.at || t.value.tps !== tps) {
       await storage.set(storageKey(source, t.id), JSON.stringify(value));
-      if (valid()) await storage.set(aliasKey(t.rawWorkspace, t.pane), JSON.stringify({ id: t.id, at: t.end }));
+      if (valid2()) await storage.set(aliasKey(t.rawWorkspace, t.pane), JSON.stringify({ id: t.id, at: t.end }));
     }
-    if (valid()) return value;
-    function valid() {
+    if (valid2()) return value;
+    function valid2() {
       return !signal.aborted && turns.get(t.pane) === t && currentTurn(source, t.id) === t && scope?.workspaceId === source.workspaceId && candidate(t.id);
     }
   }
@@ -1132,7 +1287,7 @@ function createNativeAgy({ storage, host }, publish, cli = query) {
     const matches = [...panes.values()].filter((pane) => pane.id === id && pane.workspaces.includes(workspace));
     return matches.length === 1 ? matches[0].chat : void 0;
   }
-  async function reading(source, id, receipt, force) {
+  async function reading(source, id, receipt, force, panelSignal) {
     if (source.harness !== "antigravity") return receipt;
     const t = currentTurn(source, id);
     if (source.workspaceId === scope?.workspaceId && candidate(id)) await settle(source, t, force);
@@ -1142,13 +1297,18 @@ function createNativeAgy({ storage, host }, publish, cli = query) {
     } catch {
     }
     const nativeChat = source.workspaceId === scope?.workspaceId && source.directory === scope?.directory && candidate(id);
-    const usage = nativeChat && readLocalAgyUsage(id, void 0, chatFor(source.workspaceId, id));
+    const chat = nativeChat && chatFor(source.workspaceId, id);
+    const detail = nativeChat && panelSignal && await readAgyPanelUsage(id, panelSignal, chat);
+    panelSignal?.throwIfAborted();
+    const usage = detail || nativeChat && readLocalAgyUsage(id, void 0, chat);
     const ownSpeed = Number.isFinite(row?.tps) && row.tps > 0 && Number.isFinite(row.at) && row.at > 0 && (!receipt.summary.speed || row.at > receipt.speedAt);
     const at = Math.max(usage?.at || 0, ownSpeed ? row.at : 0, receipt.at);
     return {
       ...receipt,
       at,
       readAt: Date.now(),
+      tokens: usage ? detail?.tokens : receipt.tokens,
+      sessionHit: usage ? detail?.sessionHit : receipt.sessionHit,
       note: at ? void 0 : "\u7B49\u5F85\u539F\u751F AGY \u5B8C\u6210\u4E00\u8F6E\u6587\u5B57\u56DE\u590D\uFF0C\u6216\u63A5\u6536\u7EC8\u7AEF\u72B6\u6001\u884C\u91C7\u6837\u3002",
       hitLabel: usage ? "\u6700\u8FD1\u56DE\u590D\u547D\u4E2D\u7387" : void 0,
       hitNote: usage?.hit === 0 ? "AGY \u8BB0\u5F55\u4E3A 0\uFF0C\u53EF\u80FD\u662F\u96F6\u547D\u4E2D\uFF0C\u4E5F\u53EF\u80FD\u662F\u6A21\u578B\u672A\u4E0A\u62A5\u3002" : void 0,
@@ -1172,7 +1332,7 @@ function createNativeAgy({ storage, host }, publish, cli = query) {
 // lib/opencode.mjs
 import { execFile as execFile2 } from "node:child_process";
 import { access } from "node:fs/promises";
-import { isAbsolute as isAbsolute5, win32 as win323 } from "node:path";
+import { isAbsolute as isAbsolute6, win32 as win323 } from "node:path";
 var BridgeError = class extends Error {
   constructor(code, message) {
     super(message);
@@ -1188,7 +1348,7 @@ function sameDirectory(a, b) {
 var openCode = (agent) => agent === "opencode" || agent === "opencode2";
 function scopeFrom(context, workspaces, agents, supports = openCode) {
   const workspace = workspaces.find((row) => row.id === context?.workspaceId);
-  if (!workspace || !isAbsolute5(workspace.path) && !win323.isAbsolute(workspace.path))
+  if (!workspace || !isAbsolute6(workspace.path) && !win323.isAbsolute(workspace.path))
     return { eligible: false, reason: "\u8BF7\u5148\u9009\u62E9\u672C\u673A\u5DE5\u4F5C\u533A\u3002", candidates: [] };
   if (workspace.hostId && workspace.hostId !== "local")
     return { eligible: false, reason: "\u6B64\u7248\u672C\u4EC5\u8BFB\u53D6\u672C\u673A\u5DE5\u4F5C\u533A\u3002", candidates: [] };
@@ -1234,7 +1394,7 @@ function selectAgent(scope, selected, prompt = "\u8BF7\u9009\u62E9\u8981\u8BFB\u
 }
 async function executable(setting = "", platform = process.platform) {
   if (setting) {
-    if (!isAbsolute5(setting) && !win323.isAbsolute(setting))
+    if (!isAbsolute6(setting) && !win323.isAbsolute(setting))
       throw new BridgeError("executable", "\u8BF7\u586B\u5199 OpenCode \u53EF\u6267\u884C\u6587\u4EF6\u7684\u5B8C\u6574\u8DEF\u5F84\u3002");
     if (/\.(cmd|bat)$/i.test(setting))
       throw new BridgeError("executable", "\u8BF7\u9009\u62E9 opencode.exe\uFF0C\u907F\u514D\u4F7F\u7528\u6279\u5904\u7406\u542F\u52A8\u5668\u3002");
@@ -1524,9 +1684,9 @@ function modelReferences(rows, complete) {
   return [...byModel.values()].sort((a, b) => b.at - a.at).slice(0, 24);
 }
 function summarize(rows, { model = "", since = -Infinity, until = Infinity, running = false, complete = true } = {}) {
-  const totals = { input: 0, read: 0, write: 0, output: 0, reasoning: 0 };
+  const totals2 = { input: 0, read: 0, write: 0, output: 0, reasoning: 0 };
   const models = /* @__PURE__ */ new Set();
-  let latestModel;
+  let latestModel, lastUsage;
   let missing = 0;
   let compactionTokens = 0;
   let counted = 0;
@@ -1539,6 +1699,7 @@ function summarize(rows, { model = "", since = -Infinity, until = Infinity, runn
     models.add(row.model);
     if (row.type === "assistant") latestModel = row.model;
     if (!included(row)) continue;
+    if (row.type === "assistant" && (row.ended || row.usage)) lastUsage = row.usage ?? null;
     if (row.type === "assistant" && row.first >= row.created) ttft = row.first - row.created;
     if (!row.usage) {
       if (row.ended) missing++;
@@ -1560,12 +1721,12 @@ function summarize(rows, { model = "", since = -Infinity, until = Infinity, runn
         recentRates.push(tokens * 1e3 / duration);
       }
     }
-    for (const field of Object.keys(totals)) {
-      totals[field] += row.usage[field];
+    for (const field of Object.keys(totals2)) {
+      totals2[field] += row.usage[field];
       if (row.type === "compaction") compactionTokens += row.usage[field];
     }
   }
-  const inputTotal = totals.input + totals.read + totals.write;
+  const inputTotal = totals2.input + totals2.read + totals2.write;
   const turn = recentTurn(rows, running, complete);
   const settled = turn?.bounded && turn.steps.every(included) ? turn.steps : [];
   const speed2 = settled.length ? generationRate(settled) : void 0;
@@ -1576,18 +1737,19 @@ function summarize(rows, { model = "", since = -Infinity, until = Infinity, runn
     if (total > 0) turnHit = read / total;
   }
   const usage = {
-    uncachedInput: totals.input,
-    cacheRead: totals.read,
-    cacheWrite: totals.write,
+    uncachedInput: totals2.input,
+    cacheRead: totals2.read,
+    cacheWrite: totals2.write,
     totalInput: inputTotal,
-    output: totals.output,
-    reasoning: totals.reasoning
+    output: totals2.output,
+    reasoning: totals2.reasoning
   };
   return {
-    totals,
+    totals: totals2,
     usage,
+    lastUsage: lastUsage ?? null,
     inputTotal,
-    hit: inputTotal ? totals.read / inputTotal : void 0,
+    hit: inputTotal ? totals2.read / inputTotal : void 0,
     missing,
     counted,
     compactionTokens,
@@ -1618,7 +1780,7 @@ function project(message) {
 }
 function createCollector() {
   let identity, verified, history = [], complete = false, lastMessage, toolLengths = /* @__PURE__ */ new Map();
-  return async function collect(client, id, directory, signal, { fullHistory = true, pageLimit = fullHistory ? 100 : 2, seed } = {}) {
+  return async function collect(client, id, directory, signal, { fullHistory = true, latestOnly = false, pageLimit = fullHistory ? 100 : 2, seed } = {}) {
     const key = directory + "\n" + id;
     const session = identity === key ? verified : await verifySession(client, id, directory, signal);
     const base = identity === key ? { rows: history, complete } : await seed?.();
@@ -1640,7 +1802,8 @@ function createCollector() {
       overlap = rows.some((row) => existing.has(row.id));
       cursor = response.cursor.next;
       ended = cursor == null;
-      if (overlap || ended) break;
+      const confirmStart = latestOnly && page === 0 && rows.length > 0 && rows.length < 40 && !(overlap && base?.complete) && rows.some((row) => row.type === "assistant" && row.ended);
+      if (ended || !confirmStart && (overlap || latestOnly)) break;
       if (cursors.has(cursor)) throw new BridgeError("protocol", "OpenCode \u8FD4\u56DE\u4E86\u91CD\u590D\u7684\u5206\u9875\u6E38\u6807\u3002");
       cursors.add(cursor);
     }
@@ -1694,7 +1857,7 @@ function createSource({ clientFactory, locate, checkpoints }) {
       shared.throwIfAborted();
       const data = await collect(client, id, scope.directory, shared, {
         fullHistory,
-        pageLimit: fullHistory ? 100 : 1,
+        latestOnly: !fullHistory,
         seed: checkpoints && (() => checkpoints.seed(scope, id))
       });
       shared.throwIfAborted();
@@ -2010,7 +2173,7 @@ function createCheckpoints(storage, { prefix, modelReferences: modelReferences2 
         committed.delete(identity);
         committed.set(identity, ticket);
         if (committed.size > 768) committed.delete(committed.keys().next().value);
-        if (!old?.pending && old?.fingerprint === fingerprint && old.summary?.usage) return;
+        if (!old?.pending && old?.fingerprint === fingerprint && old.summary?.usage && Object.hasOwn(old.summary, "lastUsage")) return;
         if (!data.complete && old?.complete && old.tail === data.rows.at(-1)?.id && !old.rows && !old.pending) return;
         const rows = deflateRawSync(packed, { level: 1 }).toString("base64");
         const record = {
@@ -2385,7 +2548,7 @@ function startMetrics(orca, { clientFactory = createClient, locate = executable,
     if (!scope.directory || !agents.some((a) => a.agent === "antigravity" && !a.sessionId && !a.terminalId)) return scope;
     return scopeFrom(ctx, workspaces, await native.restoreRoster(ctx.workspaceId, agents), metricsHarness);
   }
-  const readExport2 = (source, id, force) => native.reading(source, id, exportedReading(source, id), force);
+  const readExport2 = (source, id, force, panelSignal) => native.reading(source, id, exportedReading(source, id), force, panelSignal);
   const follow = followChat(orca, {
     bar,
     checkpoints,
@@ -2413,9 +2576,11 @@ function startMetrics(orca, { clientFactory = createClient, locate = executable,
     const model = data.summary.models.includes(filter?.model) ? filter.model : "";
     const since = Number.isFinite(filter?.since) ? filter.since : -Infinity;
     let rows = existingRows;
-    if ((model || Number.isFinite(since)) && data.persisted && !rows && data.canFilter) {
+    const legacy = !Object.hasOwn(data.summary, "lastUsage");
+    if ((legacy || model || Number.isFinite(since)) && data.persisted && !rows && data.canFilter) {
       rows = (await checkpoints.seed(source, data.session.id))?.rows;
     }
+    if (legacy && rows) data.summary = summarize(rows, { running: data.running, complete: data.complete });
     return { ...data, hasData: true, barBound: bar.matches(source, data.session.id), filtered: rows && summarize(rows, { model, since, running: data.running, complete: data.complete }) };
   }
   async function sample(signal, fullHistory, localOnly, archive, filter, choice, pinChoice, forceRead, expectedWorkspace) {
@@ -2508,7 +2673,7 @@ function startMetrics(orca, { clientFactory = createClient, locate = executable,
       if (!id) return { scope, agentId: agent.id, pendingSession: true };
       if (wantsPin) await pinSelected();
       signal.throwIfAborted();
-      const data2 = await readExport2(source, id, forceRead);
+      const data2 = await readExport2(source, id, forceRead, signal);
       signal.throwIfAborted();
       await bar.update(source, id, data2);
       signal.throwIfAborted();
