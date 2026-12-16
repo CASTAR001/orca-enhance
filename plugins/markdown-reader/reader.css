@@ -74,6 +74,19 @@ blockquote > :first-child { margin-block-start: 0; }
 blockquote > :last-child { margin-block-end: 0; }
 details > pre { font-family: inherit; overflow: auto; white-space: pre-wrap; }
 .unavailable-resource { color: var(--quiet); text-decoration: underline dotted; text-underline-offset: 0.16em; }
+#document img { max-width: 100%; height: auto; vertical-align: middle; }
+.pick-image {
+  max-width: 100%;
+  padding: 0.1em 0.55em;
+  font: inherit;
+  overflow-wrap: anywhere;
+  color: var(--link);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 0.45em;
+  cursor: pointer;
+}
+.pick-image:hover { border-color: var(--accent); }
 .task-list-item { list-style: none; }
 .task-list-item input { margin-inline: -1.1rem 0.45rem; vertical-align: -0.08em; }
 .task-list-item > p:first-of-type { display: inline; }

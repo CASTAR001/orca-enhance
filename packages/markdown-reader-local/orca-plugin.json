@@ -1,0 +1,110 @@
+{
+  "manifestVersion": 2,
+  "id": "markdown-reader",
+  "name": "文件增强阅读",
+  "version": "0.2.5",
+  "description": "增强阅读，自动匹配本机工作区中的 Markdown 文档并读取相对路径配图。",
+  "license": "MIT",
+  "execution": "trusted-worker",
+  "engines": {
+    "orca": ">=1.4.282"
+  },
+  "pluginApi": 1,
+  "capabilities": [
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "workspace:read"
+    }
+  ],
+  "contributes": {
+    "customEditors": [
+      {
+        "id": "markdown",
+        "title": "文件增强阅读",
+        "extensions": [
+          ".md",
+          ".markdown"
+        ],
+        "entry": "index.html",
+        "priority": "option",
+        "contentKind": "text",
+        "frame": "isolated"
+      }
+    ],
+    "settings": [
+      {
+        "key": "textZh",
+        "title": "正文中文",
+        "description": "汉字及中文标点。留空跟随原生后备。",
+        "type": "string",
+        "default": "",
+        "placeholder": "PingFang SC / Microsoft YaHei",
+        "maxLength": 128
+      },
+      {
+        "key": "textEn",
+        "title": "正文西文",
+        "description": "西文及半角标点。留空跟随原生界面字体。",
+        "type": "string",
+        "default": "",
+        "placeholder": "Helvetica Neue / Segoe UI",
+        "maxLength": 128
+      },
+      {
+        "key": "textDigits",
+        "title": "正文数字",
+        "description": "正文的 0–9。留空跟随正文西文。",
+        "type": "string",
+        "default": "",
+        "placeholder": "Arial / Verdana",
+        "maxLength": 128
+      },
+      {
+        "key": "codeZh",
+        "title": "代码中文",
+        "description": "行内代码及代码块中的汉字及中文标点。",
+        "type": "string",
+        "default": "",
+        "placeholder": "Noto Sans Mono CJK SC / Microsoft YaHei",
+        "maxLength": 128
+      },
+      {
+        "key": "codeEn",
+        "title": "代码西文",
+        "description": "行内代码及代码块中的西文、半角标点及数字。建议使用等宽字体。",
+        "type": "string",
+        "default": "",
+        "placeholder": "Menlo / Consolas",
+        "maxLength": 128
+      },
+      {
+        "key": "zhFallback",
+        "title": "共用中文后备",
+        "description": "正文和代码所选中文字体缺字时使用。留空使用系统后备。",
+        "type": "string",
+        "default": "",
+        "placeholder": "Noto Sans CJK SC / SimSun",
+        "maxLength": 128
+      },
+      {
+        "key": "outerLight",
+        "title": "浅色阅读背景",
+        "type": "string",
+        "default": "",
+        "maxLength": 7,
+        "description": "可填写六位十六进制色值。留空时跟随宿主。"
+      },
+      {
+        "key": "outerDark",
+        "title": "深色阅读背景",
+        "type": "string",
+        "default": "",
+        "maxLength": 7,
+        "description": "可填写六位十六进制色值。留空时跟随宿主。"
+      }
+    ]
+  },
+  "main": "image-worker.mjs"
+}

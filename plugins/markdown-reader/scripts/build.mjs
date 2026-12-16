@@ -4,7 +4,8 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
-const output = join(root, '../../packages/markdown-reader')
+const localImages = process.argv.includes('--local-images')
+const output = join(root, '../../packages', localImages ? 'markdown-reader-local' : 'markdown-reader')
 const manifest = JSON.parse(await readFile(join(root, 'orca-plugin.json'), 'utf8'))
 const info = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'))
 if (manifest.version !== info.version) throw new Error('Plugin and package versions differ')
@@ -17,6 +18,7 @@ const { outputFiles, metafile } = await build({
   platform: 'browser',
   format: 'esm',
   target: 'chrome120',
+  define: { __LOCAL_IMAGES__: String(localImages) },
   minify: true,
   legalComments: 'eof',
   metafile: true,
@@ -48,5 +50,12 @@ await Promise.all([
   writeFile(join(output, 'THIRD_PARTY_NOTICES.txt'), notices.join('\n\n') + '\n'),
   ...['index.html', 'reader.css', 'LICENSE'].map(path => copyFile(join(root, path), join(output, path)))
 ])
-await copyFile(join(root, 'orca-plugin.json'), join(output, 'orca-plugin.json'))
+if (localImages) {
+  manifest.execution = 'trusted-worker'
+  manifest.capabilities.push({ kind: 'workspace:read' })
+  manifest.main = 'image-worker.mjs'
+  manifest.description = '增强阅读，自动匹配本机工作区中的 Markdown 文档并读取相对路径配图。'
+  await copyFile(join(root, 'src', manifest.main), join(output, manifest.main))
+}
+await writeFile(join(output, 'orca-plugin.json'), JSON.stringify(manifest, null, 2) + '\n')
 console.log(`Orca package built in ${output}`)

@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "markdown-reader",
   "name": "文件增强阅读",
-  "version": "0.2.3",
+  "version": "0.2.5",
   "description": "文件工具栏中的独立 Markdown 阅读视图，支持六类字体和 OpenCodex 风格代码块。",
   "license": "MIT",
   "execution": "sandboxed-ui",

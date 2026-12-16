@@ -2,4 +2,5 @@
 packages/** -text linguist-generated=true
 # Bundled language grammars contain literal whitespace inside multiline strings.
 packages/markdown-reader/reader.js -diff
+packages/markdown-reader-local/reader.js -diff
 packages/word-a4/viewer.js -diff

@@ -8,7 +8,7 @@
   },
   "scripts": {
     "deps": "npm ci --ignore-scripts && npm --prefix plugins/markdown-reader ci --ignore-scripts && npm --prefix plugins/word-a4 ci --ignore-scripts",
-    "build": "node plugins/markdown-reader/scripts/build.mjs && node plugins/word-a4/build.mjs && node scripts/build-metrics.mjs && node scripts/checksums.mjs --write",
+    "build": "node plugins/markdown-reader/scripts/build.mjs && node plugins/markdown-reader/scripts/build.mjs --local-images && node plugins/word-a4/build.mjs && node scripts/build-metrics.mjs && node scripts/checksums.mjs --write",
     "test": "node scripts/test.mjs",
     "verify": "node scripts/checksums.mjs"
   },

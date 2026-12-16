@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { resolveObjectURL } from 'node:buffer'
 import { test } from 'node:test'
 import { parseHTML } from 'linkedom'
 import { renderDocument } from '../src/document.mjs'
@@ -34,13 +35,111 @@ test('routes local anchors, repeat references and circular footnotes to stable t
   assert.equal(article.querySelectorAll('#reader-note-2 .footnote-returns a').length, 2)
 })
 
-test('handles Markdown as text and leaves formulas and relative resources to the native view', () => {
+test('leaves HTML inert, provides an external image link and preserves formulas and tables', () => {
   const source = '<script>alert(1)</script>\n\n[无效](javascript:alert) [文件](relative.md) ![海](https://example.com/image.png) $x_1$\n\n|列|值|\n|-|-|\n|甲|乙|'
   const { article } = openDocument(source)
-  assert.equal(article.querySelector('script,a,img'), null)
+  assert.equal(article.querySelector('script,img'), null)
+  assert.equal(article.querySelectorAll('a').length, 1)
+  assert.equal(article.querySelector('a').getAttribute('href'), 'https://example.com/image.png')
   assert.match(article.textContent, /<script>alert\(1\)<\/script>/)
   assert.equal(article.querySelector('.math-source').textContent, 'x_1')
   assert.equal(article.querySelector('tbody td').textContent, '甲')
+})
+
+function pick(article, files, index = 0) {
+  article.querySelectorAll('button.pick-image')[index].click()
+  const picker = article.querySelector('input[type=file]')
+  Object.defineProperty(picker, 'files', { value: files, configurable: true })
+  picker.dispatchEvent(new article.ownerDocument.defaultView.Event('change'))
+}
+
+const png = name => new File(['fixture'], name, { type: 'image/png' })
+
+test('inline and reference images use inert data, preserve alt, title and enclosing links', () => {
+  const url = 'data:image/png;base64,iVBORw0KGgo='
+  const { article } = openDocument(`[![预览](${url} "标题")](https://example.org) ![引用][photo]\n\n[photo]: ${url}`)
+  const [first, second] = article.querySelectorAll('img')
+  assert.equal(first.getAttribute('src'), url)
+  assert.equal(first.alt, '预览')
+  assert.equal(first.title, '标题')
+  assert.equal(second.alt, '引用')
+  assert.equal(first.parentElement.closest('a').getAttribute('href'), 'https://example.org/')
+  assert.equal(article.querySelector('input'), null)
+  first.dispatchEvent(new article.ownerDocument.defaultView.Event('error'))
+  assert.equal(article.querySelectorAll('img').length, 1)
+  assert.match(article.textContent, /图片 · 预览/)
+})
+
+test('a single explicit selection fills matching slots and drops object URLs on disposal', () => {
+  const notices = []
+  const { article, dispose } = openDocument(
+    '![图](./a/%E5%9B%BE%201.png?v=1) ![引用][img]\n\n[img]: <a/图 1.png>\n\n![空格](a/图 2.png)\n\n[说明](./e%CC%81.png)',
+    { announce: message => notices.push(message) })
+  assert.equal(article.querySelectorAll('.pick-image').length, 4)
+  assert.equal(article.querySelector('img'), null)
+  pick(article, [png('图 1.png'), png('图 2.png'), png('é.png'), png('other.png')])
+  const images = [...article.querySelectorAll('img')]
+  assert.equal(images.length, 4)
+  assert.equal(notices.length, 1)
+  assert.equal(images[0].src, images[1].src)
+  assert.equal(new Set(images.map(img => img.src)).size, 3)
+  assert.equal(article.querySelector('.pick-image'), null)
+  for (const img of images) assert.ok(resolveObjectURL(img.src))
+  dispose()
+  for (const img of images) assert.equal(resolveObjectURL(img.src), undefined)
+})
+
+test('do not guess between identical names or attach local files to another document', () => {
+  const source = '![甲](a/test.png) ![乙](b/test.png)'
+  const first = openDocument(source)
+  const second = openDocument(source)
+  const { article } = first
+  pick(article, [png('test.png'), png('test.png')])
+  assert.equal(article.querySelector('img'), null)
+  pick(article, [png('test.png')], 1)
+  assert.equal(article.querySelectorAll('img').length, 1)
+  assert.equal(article.querySelector('img').alt, '乙')
+  assert.equal(second.article.querySelector('img'), null)
+  first.dispose()
+  pick(article, [png('test.png')])
+  assert.equal(article.querySelectorAll('img').length, 1)
+  second.dispose()
+})
+
+test('a broken local image can be reselected and its previous blob is revoked', () => {
+  const { article, dispose } = openDocument('![照片](img.png)')
+  pick(article, [new File(['text'], 'img.png', { type: 'text/html' })])
+  assert.equal(article.querySelector('img'), null)
+  pick(article, [png('img.png')])
+  const img = article.querySelector('img')
+  img.dispatchEvent(new article.ownerDocument.defaultView.Event('error'))
+  assert.ok(article.querySelector('.pick-image'))
+  pick(article, [png('img.png')])
+  assert.equal(resolveObjectURL(img.src), undefined)
+  assert.ok(article.querySelector('img'))
+  dispose()
+})
+
+test('never request outside images and keep nested image actions out of links', () => {
+  const { article } = openDocument(
+    '[![预览](pic.png)](https://example.com/docs) [![图](https://example.org/p.png)](https://example.org/full)')
+  assert.equal(article.querySelector('a button, a a, img'), null)
+  assert.ok(article.querySelector('.pick-image'))
+  assert.deepEqual([...article.querySelectorAll('a')].map(a => a.getAttribute('href')),
+    ['https://example.com/docs', 'https://example.org/p.png', 'https://example.org/full'])
+})
+
+test('raw HTML, code, escaped syntax, unsupported schemes and SVG remain inert', () => {
+  const source = [
+    '<img src="a.png" onerror="alert(1)">', '`![x](a.png)`', '\\![x](a b.png)',
+    '![x](javascript:alert)', '![x](//example.com/x.png)', '![x](blob:untrusted.png)',
+    '![x](https://demo:fixture@example.org/x.png)', '![x](data:image/svg+xml;base64,AA==)',
+    '![x](data:text/html;base64,AA==)', '![x](file:///example/a.png)'
+  ]
+  const { article } = openDocument(source.join('\n\n'))
+  assert.equal(article.querySelector('img, a, button, input, script, svg'), null)
+  assert.ok(article.querySelector('code'))
+  assert.match(article.textContent, /<img src=/)
 })
 
 test('keeps unchanged fence settings on a new document version and copies untouched patch text', async () => {

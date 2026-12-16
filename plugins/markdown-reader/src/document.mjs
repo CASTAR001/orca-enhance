@@ -7,6 +7,7 @@ import { cjkFriendlyExtension } from 'micromark-extension-cjk-friendly'
 import { gfm } from 'micromark-extension-gfm'
 import { math } from 'micromark-extension-math'
 import { createCodeBlock } from './code-block.mjs'
+import { createImages, localImagePath } from './images.mjs'
 
 const parser = {
   extensions: [gfm(), math(), cjkFriendlyExtension()],
@@ -61,7 +62,7 @@ function renderFormula(dom, node) {
   return element
 }
 
-export function renderDocument(dom, source, { previousBlocks = new Map(), previousTables = new Map(), copyText, announce } = {}) {
+export function renderDocument(dom, source, { previousBlocks = new Map(), previousTables = new Map(), copyText, announce, loadImages } = {}) {
   const tables = new Map()
   const { text, properties } = frontmatter(source)
   const tree = fromMarkdown(text, parser)
@@ -71,7 +72,8 @@ export function renderDocument(dom, source, { previousBlocks = new Map(), previo
   const slugger = new GithubSlugger()
   const blocks = new Map()
   const restoreScroll = []
-  const disposers = []
+  const images = createImages(dom, announce)
+  const disposers = [images.dispose]
   const fragment = dom.createDocumentFragment()
 
   function collect(node) {
@@ -114,16 +116,28 @@ export function renderDocument(dom, source, { previousBlocks = new Map(), previo
         try { anchor = decodeURIComponent(anchor) } catch { /* Preserve the original identifier. */ }
         link.href = `#${encodeURIComponent(`reader-heading-${anchor}`)}`
       }
-      const urlAsLabel = url && (isBare || label === href || `http://${label}` === href)
+      const urlAsLabel = url && node.children.every(child => child.type === 'text') &&
+        (isBare || label === href || `http://${label}` === href)
       if (urlAsLabel) link.textContent = linkName(url)
       else populate(link, node.children)
       if (!urlAsLabel && target.title) link.title ||= target.title
+      // Keep a linked image's action separate from its enclosing link.
+      if (link.querySelector('button.pick-image, a')) {
+        const group = dom.createDocumentFragment()
+        group.append(...link.childNodes)
+        link.textContent = '原链接'
+        group.append(' ', link, suffix)
+        return group
+      }
       if (suffix) {
         const grouped = dom.createDocumentFragment()
         grouped.append(link, suffix)
         return grouped
       }
       return link
+    }
+    if (localImagePath(href) && node.children.every(child => child.type === 'text')) {
+      return images.render(href, label, target.title)
     }
     const unresolved = populate(dom.createElement('span'), node.children)
     unresolved.className = 'unavailable-resource'
@@ -179,7 +193,16 @@ export function renderDocument(dom, source, { previousBlocks = new Map(), previo
 
   function render(node) {
     switch (node.type) {
-      case 'text':
+      case 'text': {
+        // CommonMark leaves an unquoted filename with spaces as plain text.
+        // Recover only a standalone local image, never code or escaped syntax.
+        if (node.value.startsWith('![') && node.position &&
+            text.slice(node.position.start.offset, node.position.end.offset) === node.value) {
+          const match = /^!\[([^\]\n]*)\]\(([^()\n<>"]+)\)$/.exec(node.value)
+          if (match?.[2].includes(' ') && localImagePath(match[2])) return images.render(match[2], match[1])
+        }
+        return dom.createTextNode(node.value)
+      }
       case 'html': return dom.createTextNode(node.value)
       case 'paragraph': return populate(dom.createElement('p'), node.children)
       case 'heading': {
@@ -226,11 +249,9 @@ export function renderDocument(dom, source, { previousBlocks = new Map(), previo
       case 'linkReference': return renderLink(node)
       case 'image':
       case 'imageReference': {
-        const image = dom.createElement('span')
-        image.className = 'unavailable-resource'
-        image.textContent = node.alt ? `[图片 · ${node.alt}]` : '[图片]'
-        image.title = '切回 Orca 原生视图查看图片'
-        return image
+        const target = node.type === 'image' ? node : definitions.get(node.identifier)
+        const src = target?.url ?? ''
+        return images.render(src, node.alt ?? '', target?.title, webUrl(src))
       }
       case 'inlineMath':
       case 'math': return renderFormula(dom, node)
@@ -311,5 +332,7 @@ export function renderDocument(dom, source, { previousBlocks = new Map(), previo
     section.append(heading, list)
     fragment.append(section)
   }
+  if (images.picker) fragment.append(images.picker)
+  images.start(loadImages, source)
   return { fragment, blocks, tables, restoreScroll, dispose: () => disposers.forEach(dispose => dispose()) }
 }

@@ -1,5 +1,6 @@
 import { renderDocument, webUrl } from './document.mjs'
 import { createTypography } from './typography.mjs'
+import { loadLocalImages } from './auto-images.mjs'
 
 const host = window.orca
 const typographyStyle = document.body.style
@@ -46,6 +47,7 @@ function receiveDocument({ content, version }) {
   const position = reader.scrollTop
   const result = renderDocument(document, content.text, {
     previousBlocks: blocks, previousTables: tables,
+    loadImages: typeof __LOCAL_IMAGES__ !== 'undefined' && __LOCAL_IMAGES__ ? loadLocalImages.bind(null, host) : undefined,
     copyText: value => navigator.clipboard.writeText(value),
     announce
   })
