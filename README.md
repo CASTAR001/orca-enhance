@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | Markdown 增强阅读 · [普通版](packages/markdown-reader/) / [自动配图版](packages/markdown-reader-local/) | 0.2.5 | 在 Markdown 文件工具栏选「文件增强阅读」。支持内嵌图片、本地配图、表格列宽调整、中英文字体、代码块和 Diff。 |
 | [Word A4 分页](packages/word-a4/) | 0.1.0 | 打开 DOCX，以 A4 纸张预览纵向和横向页面。可选适合宽度或 100% 显示。 |
-| [会话缓存与速度](packages/opencode-metrics/) | 0.8.0 | 需要 Orca 1.4.300 或更新版本。左侧底栏显示缓存命中率和近似 TPS，单击刷新，再点打开右栏，对照最近和累计的输入、缓存命中与输出 Token。 |
+| [会话缓存与速度](packages/opencode-metrics/) | 0.9.0 | 需要 Orca 1.4.300 或更新版本。左侧底栏显示缓存命中率和近似 TPS，单击刷新，3 秒内再点打开右栏并重新读取，对照最近和累计的输入、缓存命中与输出 Token。 |
 
 需要跨对话的私有检查点、文件夹协作或任务交接，可以单独使用 [Orca Loop](https://github.com/CASTAR001/orca-loop)。上面三个插件均可独立使用。
 
@@ -60,7 +60,9 @@ orca plugin install ./packages/opencode-metrics --environment local
 
 Choose one Markdown 0.2.5 build. Both use the same plugin ID. The sandboxed `markdown-reader` supports manual selection of local images. The optional `markdown-reader-local` runs a trusted Node.js worker with your OS account's access to locate saved documents and load relative images. Both display embedded images and leave external images as links.
 
-The Markdown reader provides resizable columns, font controls and code previews. Word A4 previews a copy of DOCX files. Metrics 0.8.0 requires Orca 1.4.300 or newer. The left status bar shows cache hit rate and estimated speed. Click once to refresh and again to compare recent and cumulative input, cached and output tokens in the sidebar. The worker uses local agent records. It runs with your user account's access. Review [data access](docs/privacy.md#english) before approving. For cross-session checkpoints and handoffs, see [Orca Loop](https://github.com/CASTAR001/orca-loop).
+The Markdown reader provides resizable columns, font controls and code previews. Word A4 previews a copy of DOCX files. Metrics 0.9.0 requires Orca 1.4.300 or newer. The left status bar shows cache hit rate and estimated speed. Click once to refresh and again within three seconds to compare recent and cumulative input, cached and output tokens in the sidebar. The worker uses local agent records. It runs with your user account's access. Review [data access](docs/privacy.md#english) before approving. For cross-session checkpoints and handoffs, see [Orca Loop](https://github.com/CASTAR001/orca-loop).
+
+展开右栏「指标状态」可核对会话匹配、来源、采样时间和数据完整性。Codex 有可靠记录时显示上下文占用和首字延迟。只有分别取得对应时段，才会同时列出生成速度和含等待的回合均速。
 
 ## 源码与许可
 

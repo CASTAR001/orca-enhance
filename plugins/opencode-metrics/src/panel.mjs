@@ -1,9 +1,11 @@
 import { host, element as el, choices, definitions, numeric, percent, button } from '../../../lib/panel.mjs'
 import { tokenTable } from './token-table.mjs'
+import { origins } from '../../../lib/metrics-core/reading.mjs'
+import { contextPanel, diagnosticPanel, timingPanel } from './reading-panel.mjs'
 
 const main = document.getElementById('main'), selection = document.getElementById('selection')
 const filters = document.getElementById('filters')
-let latest, model = '', since = -Infinity, signature = '', archive
+let latest, model = '', since = -Infinity, signature = '', archive, statusOpen = false
 const models = choices('模型', [{ id: '', title: '全部模型' }], '', value => { model = value; void applyFilter() })
 const dayLabel = el('label', '起始日期'), day = el('input')
 day.type = 'date'; day.addEventListener('change', () => {
@@ -61,7 +63,8 @@ function usageTable(state) {
 }
 function draw() {
   const state = latest || {}
-  const nextSignature = JSON.stringify([state.scope?.workspaceId, state.scope?.candidates, state.agentId, state.sessions, state.archives, state.scope?.mode, state.scope?.recent, state.session?.id, archive])
+  statusOpen = main.querySelector('.metrics-health')?.open ?? statusOpen
+  const nextSignature = JSON.stringify([state.scope?.workspaceId, state.scope?.candidates, state.agentId, state.sessions, state.archives, state.scope?.mode, state.scope?.origin, state.scope?.recent, state.session?.id, archive])
   if (nextSignature !== signature) {
     signature = nextSignature; selection.replaceChildren()
     if (state.scope?.mode === 'manual') {
@@ -76,7 +79,8 @@ function draw() {
       selection.append(choices('监控会话', [{ id: '', title: '请选择' }, ...state.scope.candidates], state.agentId,
         value => { if (value) void select(value) }))
       const recent = state.scope.recent === 'done' ? '最近完成的会话' : '最近等待输入的会话'
-      selection.append(el('small', state.scope.recent ? '自动显示' + recent + '。手动选择可固定底栏读数。' : '手动选择会固定本工作区的底栏读数。'))
+      const match = state.scope.recent ? '自动显示' + recent : origins[state.scope.origin]
+      selection.append(el('small', match ? match + '。手动选择会固定底栏读数。' : '手动选择会固定本工作区的底栏读数。'))
     }
     if (state.sessions?.length) selection.append(choices('终端对应的会话',
       [{ id: '', title: '请选择' }, ...state.sessions], '', value => { if (value) void select(state.agentId, value) }))
@@ -99,7 +103,7 @@ function draw() {
     return
   }
   if (state.external) {
-    const nodes = [el('p', state.external + ' · ' + state.session.title, 'quiet')]
+    const nodes = [el('p', state.external + ' · ' + state.session.title, 'quiet source')]
     if (state.warning) nodes.push(el('p', state.warning, 'bubble'))
     if (state.note) nodes.push(el('p', state.note))
     else {
@@ -109,11 +113,11 @@ function draw() {
         [state.speedLabel, state.summary.speed ? '≈ ' + numeric(state.summary.speed.tps) : '—']]) {
         const item = el('div', label); item.append(el('strong', value)); numbers.append(item)
       }
-      nodes.push(numbers, usageTable(state))
+      nodes.push(numbers, ...contextPanel(state), usageTable(state), ...timingPanel(state))
       if (state.hitNote) nodes.push(el('small', '* ' + state.hitNote))
       if (state.speedAt != null) nodes.push(el('small', '速度测量于 ' + new Date(state.speedAt).toLocaleString()))
     }
-    nodes.push(button('刷新当前会话', () => readSelected()))
+    nodes.push(button('刷新当前会话', () => readSelected()), diagnosticPanel(state, statusOpen))
     main.replaceChildren(...nodes)
     return
   }
@@ -143,7 +147,7 @@ function draw() {
     selectNode.value = model
   }
   const result = state.filtered || state.summary
-  const nodes = [el('p', `${state.scope.name} · ${state.session.title}`, 'quiet')]
+  const nodes = [el('p', [state.scope.name, state.session.title].filter(Boolean).join(' · '), 'quiet source')]
   if (state.persisted) nodes.push(el('small', '本地结算快照 · ' + new Date(state.at).toLocaleString()))
   if (state.warning) nodes.push(el('p', state.warning, 'bubble'))
   const numbers = el('div', null, 'numbers')
@@ -153,13 +157,13 @@ function draw() {
   const speedText = speed == null ? '—' : `${live != null || result.speed?.includesWait ? '≈ ' : ''}${numeric(speed)}`
   const narrowed = !!model || since !== -Infinity
   for (const [label, value] of [[narrowed ? '筛选命中率' : !state.complete || result.missing ? '已读命中率' : '会话累计命中率', percent(result.hit)],
-    [live != null ? '生成中 TPS' : result.speed?.includesWait ? '回合平均 TPS（含等待）' : result.previous ? '上轮 TPS' : '结算 TPS', speedText]]) {
+    [live != null ? '生成中 TPS' : result.speed?.includesWait ? '步骤均速（含等待）' : result.previous ? '上轮生成 TPS' : '生成 TPS', speedText]]) {
     const item = el('div', label); item.append(el('strong', value)); numbers.append(item)
   }
-  nodes.push(numbers, usageTable(state))
+  nodes.push(numbers, ...contextPanel(state), usageTable(state), ...timingPanel(state, result))
   if (!model && state.references?.length) nodes.push(definitions(state.references.map(r =>
     ['上次同模型 · ' + r.model, numeric(r.tps) + ' TPS' + (r.includesWait ? '（含等待）' : '')])))
-  if ((state.persisted || state.warning) && !state.archived) nodes.push(button('更新当前会话', () => readSelected()))
+  if (!state.archived) nodes.push(button('刷新当前会话', () => readSelected()))
   if (!state.complete) {
     nodes.push(el('p', '当前统计仅涵盖已读取部分。', 'bubble'))
     if (!state.archived) nodes.push(button('读取更多历史（最多 4,000 条）', () => readSelected(true)))
@@ -174,7 +178,7 @@ function draw() {
     [result.previous ? '上轮结算命中率' : '结算回合命中率', percent(result.turnHit)],
     ['最近调用命中率', percent(result.lastHit)],
     ['同模型命中率变化', Number.isFinite(result.hitChange) ? numeric(result.hitChange * 100) + ' 个百分点' : '—'],
-    ['首 Token 耗时', result.ttft == null ? '—' : numeric(result.ttft / 1000) + ' 秒'],
+    ...(result.timing?.ttft == null ? [['最近调用首字延迟', result.ttft == null ? '—' : numeric(result.ttft / 1000) + ' 秒']] : []),
     ['加权平均 TPS', numeric(result.average)]
   ]))
   if (result.recentRates.length) {
@@ -186,7 +190,7 @@ function draw() {
     nodes.push(el('p', '最近调用速度', 'quiet'), spark)
   }
   nodes.push(el('p', '缓存率 = 缓存读取 ÷（未缓存输入 + 缓存读取 + 缓存写入）。≈ TPS 为估算值，生成中按字符折算，结束后按上报 Token 结算。', 'quiet'))
-  nodes.push(el('small', '更新于 ' + new Date(state.at).toLocaleTimeString()))
+  nodes.push(el('small', '更新于 ' + new Date(state.at).toLocaleTimeString()), diagnosticPanel(state, statusOpen))
   main.replaceChildren(...nodes)
 }
 let timer, rosterTimer, active, epoch = 0, settling = 0, settlingId
@@ -263,7 +267,7 @@ host.plugin.on('open-monitor', () => void openMonitor())
 host.plugin.on('export-updated', event => {
   if (!document.hidden && latest?.scope?.workspaceId === event.workspaceId &&
       latest.session?.id === event.id && latest.scope.candidates.some(c => c.id === latest.agentId && c.harness === event.harness))
-    void refresh(false, !latest.working && !latest.running)
+    void refresh(false, event.settled || !latest.working && !latest.running)
 })
 host.plugin.on('focus-changed', () => {
   if (document.hidden || latest?.scope?.mode === 'manual' || !latest || !active) return

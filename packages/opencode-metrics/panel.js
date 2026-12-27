@@ -69,6 +69,90 @@ function tokenTable(state) {
   };
 }
 
+// lib/metrics-core/reading.mjs
+var origins = { auto: "\u5BBF\u4E3B\u9009\u4E2D", inferred: "\u6839\u636E\u5DE5\u4F5C\u533A\u63A8\u5B9A", recent: "\u6700\u8FD1\u6709\u6D3B\u52A8\u7684\u4F1A\u8BDD", manual: "\u624B\u52A8\u56FA\u5B9A" };
+var watchers = {
+  watching: "\u672C\u5730\u6587\u4EF6\u76D1\u542C\u5DF2\u8FDE\u63A5",
+  partial: "\u90E8\u5206\u76D1\u542C\u4E0D\u53EF\u7528",
+  manual: "\u9700\u624B\u52A8\u5237\u65B0",
+  events: "\u8DDF\u968F\u72B6\u6001\u4E8B\u4EF6",
+  export: "\u7B49\u5F85\u7528\u91CF\u5BFC\u51FA",
+  polling: "\u8FD0\u884C\u65F6\u5B9A\u65F6\u8BFB\u53D6",
+  idle: "\u7A7A\u95F2\u65F6\u7B49\u5F85\u72B6\u6001\u4E8B\u4EF6"
+};
+var clockText = (at) => Number.isFinite(at) && at > 0 ? new Date(at).toLocaleString() : "\u2014";
+function measurementDetails(data) {
+  const { summary, external, tokens } = data;
+  const partial = !!(data.limited || data.complete === false || summary?.missing || tokens?.partial);
+  const coverage = data.note ? "\u672A\u53D6\u5F97\u8BFB\u6570" : data.limited ? "\u5DF2\u8FBE\u8BFB\u53D6\u4E0A\u9650\uFF0C\u53EF\u80FD\u9057\u6F0F\u8BB0\u5F55" : tokens?.lagging ? "\u7D2F\u8BA1\u503C\u5F85\u66F4\u65B0" : partial ? "\u90E8\u5206\u8BB0\u5F55" : external && !tokens?.total ? "\u53EA\u6709\u5355\u6B21\u6570\u636E" : "\u5DF2\u8BFB\u8303\u56F4\u5185\u5B8C\u6574";
+  const source = data.sourceLabel || (external === "AGY" ? data.hitLabel ? "AGY \u672C\u5730\u8BB0\u5F55" : "AGY \u72B6\u6001\u884C" : external || (data.persisted ? "OpenCode \u672C\u5730\u5FEB\u7167" : "OpenCode API"));
+  const at = !external && summary?.measuredAt > 0 ? summary.measuredAt : data.at;
+  return {
+    partial,
+    coverage,
+    source,
+    at,
+    recent: external ? summary?.hit : summary?.lastHit,
+    cumulative: external ? data.sessionHit : summary?.hit
+  };
+}
+
+// plugins/opencode-metrics/src/reading-panel.mjs
+var milliseconds = (ms) => ms < 1e3 ? numeric(ms) + " \u6BEB\u79D2" : numeric(ms / 1e3) + " \u79D2";
+function contextPanel(state) {
+  const { used, limit } = state.context || {};
+  if (!Number.isSafeInteger(used) || used < 0 || !Number.isSafeInteger(limit) || limit <= 0) return [];
+  const section = element("section", null, "context-use");
+  const heading = element("div", null, "row spread");
+  heading.append(element("h2", "\u4E0A\u4E0B\u6587"), element("strong", percent(used / limit)));
+  const progress = element("progress");
+  progress.max = limit;
+  progress.value = Math.min(used, limit);
+  progress.setAttribute("aria-label", "\u6700\u8FD1\u4E00\u6B21\u4E0A\u62A5\u7684\u4E0A\u4E0B\u6587\u5360\u7528");
+  const note = "\u5DF2\u7528 " + numeric(used) + " / " + numeric(limit) + " \xB7 " + (used > limit ? "\u8D85\u51FA " + numeric(used - limit) : "\u5269\u4F59 " + numeric(limit - used));
+  progress.setAttribute("aria-valuetext", note);
+  section.append(heading, progress, element("small", note));
+  return [section];
+}
+function timingPanel(state, result = state.summary) {
+  const timing = state.timing || result?.timing;
+  if (state.external === "AGY") return [];
+  const rows = [];
+  const previous = result?.previous ? "\u4E0A\u8F6E" : "";
+  if (Number.isFinite(timing?.generation) && state.estimate != null)
+    rows.push([previous + "\u751F\u6210\u901F\u5EA6", numeric(timing.generation) + " TPS"]);
+  if (Number.isFinite(timing?.turn) && (!state.external || result.speed?.tps !== timing.turn || timing.generation != null))
+    rows.push([previous + "\u56DE\u5408\u5E73\u5747\uFF08\u542B\u7B49\u5F85\uFF09", "\u2248 " + numeric(timing.turn) + " TPS"]);
+  if (Number.isFinite(timing?.ttft))
+    rows.push([previous + "\u9996\u5B57\u5EF6\u8FDF", milliseconds(timing.ttft)]);
+  if (!rows.length) return [];
+  const section = element("section", null, "timing");
+  section.append(definitions(rows));
+  return [section];
+}
+function diagnosticPanel(state, open) {
+  const details = element("details", null, "metrics-health");
+  details.open = open;
+  const { source, coverage, at } = measurementDetails(state);
+  const { origin, watch, stale, snapshotError } = state.scope || {};
+  const rows = [
+    ["\u6570\u636E\u6765\u6E90", source],
+    ["\u4F1A\u8BDD\u5339\u914D", origins[origin] || "\u5F85\u786E\u8BA4"],
+    ["\u81EA\u52A8\u66F4\u65B0", watchers[watch] || "\u5F85\u786E\u8BA4"],
+    ["\u6700\u8FD1\u91C7\u6837", clockText(at)],
+    ["\u6570\u636E\u5B8C\u6574\u6027", coverage]
+  ];
+  if (state.restored) rows.push(["\u672C\u5730\u5FEB\u7167", "\u5DF2\u6838\u5B9E\u5E76\u6062\u590D"]);
+  if (snapshotError) rows.push(["\u5FEB\u7167\u5B58\u53D6", "\u6682\u4E0D\u53EF\u7528"]);
+  if (stale || state.warning && state.persisted) rows.push(["\u4E0A\u6B21\u5237\u65B0", "\u8BFB\u53D6\u5931\u8D25\uFF0C\u4FDD\u7559\u65E7\u503C"]);
+  if (!state.context && state.external !== "AGY") rows.push(["\u4E0A\u4E0B\u6587", "\u672A\u53D6\u5F97\u53EF\u9760\u7684\u7A97\u53E3\u548C\u7528\u91CF"]);
+  if (state.external === "Codex" && !state.timing?.generation)
+    rows.push(["\u751F\u6210\u901F\u5EA6", "\u7F3A\u5C11\u72EC\u7ACB\u7684\u751F\u6210\u533A\u95F4"]);
+  if (state.speedAt && state.speedAt !== at) rows.push(["\u901F\u5EA6\u91C7\u6837", clockText(state.speedAt)]);
+  details.append(element("summary", "\u6307\u6807\u72B6\u6001"), definitions(rows));
+  return details;
+}
+
 // plugins/opencode-metrics/src/panel.mjs
 var main = document.getElementById("main");
 var selection = document.getElementById("selection");
@@ -78,6 +162,7 @@ var model = "";
 var since = -Infinity;
 var signature = "";
 var archive;
+var statusOpen = false;
 var models = choices("\u6A21\u578B", [{ id: "", title: "\u5168\u90E8\u6A21\u578B" }], "", (value) => {
   model = value;
   void applyFilter();
@@ -154,7 +239,8 @@ function usageTable(state) {
 }
 function draw() {
   const state = latest || {};
-  const nextSignature = JSON.stringify([state.scope?.workspaceId, state.scope?.candidates, state.agentId, state.sessions, state.archives, state.scope?.mode, state.scope?.recent, state.session?.id, archive]);
+  statusOpen = main.querySelector(".metrics-health")?.open ?? statusOpen;
+  const nextSignature = JSON.stringify([state.scope?.workspaceId, state.scope?.candidates, state.agentId, state.sessions, state.archives, state.scope?.mode, state.scope?.origin, state.scope?.recent, state.session?.id, archive]);
   if (nextSignature !== signature) {
     signature = nextSignature;
     selection.replaceChildren();
@@ -180,7 +266,8 @@ function draw() {
         }
       ));
       const recent = state.scope.recent === "done" ? "\u6700\u8FD1\u5B8C\u6210\u7684\u4F1A\u8BDD" : "\u6700\u8FD1\u7B49\u5F85\u8F93\u5165\u7684\u4F1A\u8BDD";
-      selection.append(element("small", state.scope.recent ? "\u81EA\u52A8\u663E\u793A" + recent + "\u3002\u624B\u52A8\u9009\u62E9\u53EF\u56FA\u5B9A\u5E95\u680F\u8BFB\u6570\u3002" : "\u624B\u52A8\u9009\u62E9\u4F1A\u56FA\u5B9A\u672C\u5DE5\u4F5C\u533A\u7684\u5E95\u680F\u8BFB\u6570\u3002"));
+      const match = state.scope.recent ? "\u81EA\u52A8\u663E\u793A" + recent : origins[state.scope.origin];
+      selection.append(element("small", match ? match + "\u3002\u624B\u52A8\u9009\u62E9\u4F1A\u56FA\u5B9A\u5E95\u680F\u8BFB\u6570\u3002" : "\u624B\u52A8\u9009\u62E9\u4F1A\u56FA\u5B9A\u672C\u5DE5\u4F5C\u533A\u7684\u5E95\u680F\u8BFB\u6570\u3002"));
     }
     if (state.sessions?.length) selection.append(choices(
       "\u7EC8\u7AEF\u5BF9\u5E94\u7684\u4F1A\u8BDD",
@@ -218,7 +305,7 @@ function draw() {
     return;
   }
   if (state.external) {
-    const nodes2 = [element("p", state.external + " \xB7 " + state.session.title, "quiet")];
+    const nodes2 = [element("p", state.external + " \xB7 " + state.session.title, "quiet source")];
     if (state.warning) nodes2.push(element("p", state.warning, "bubble"));
     if (state.note) nodes2.push(element("p", state.note));
     else {
@@ -232,11 +319,11 @@ function draw() {
         item.append(element("strong", value));
         numbers2.append(item);
       }
-      nodes2.push(numbers2, usageTable(state));
+      nodes2.push(numbers2, ...contextPanel(state), usageTable(state), ...timingPanel(state));
       if (state.hitNote) nodes2.push(element("small", "* " + state.hitNote));
       if (state.speedAt != null) nodes2.push(element("small", "\u901F\u5EA6\u6D4B\u91CF\u4E8E " + new Date(state.speedAt).toLocaleString()));
     }
-    nodes2.push(button("\u5237\u65B0\u5F53\u524D\u4F1A\u8BDD", () => readSelected()));
+    nodes2.push(button("\u5237\u65B0\u5F53\u524D\u4F1A\u8BDD", () => readSelected()), diagnosticPanel(state, statusOpen));
     main.replaceChildren(...nodes2);
     return;
   }
@@ -273,7 +360,7 @@ function draw() {
     selectNode.value = model;
   }
   const result = state.filtered || state.summary;
-  const nodes = [element("p", `${state.scope.name} \xB7 ${state.session.title}`, "quiet")];
+  const nodes = [element("p", [state.scope.name, state.session.title].filter(Boolean).join(" \xB7 "), "quiet source")];
   if (state.persisted) nodes.push(element("small", "\u672C\u5730\u7ED3\u7B97\u5FEB\u7167 \xB7 " + new Date(state.at).toLocaleString()));
   if (state.warning) nodes.push(element("p", state.warning, "bubble"));
   const numbers = element("div", null, "numbers");
@@ -284,15 +371,15 @@ function draw() {
   const narrowed = !!model || since !== -Infinity;
   for (const [label, value] of [
     [narrowed ? "\u7B5B\u9009\u547D\u4E2D\u7387" : !state.complete || result.missing ? "\u5DF2\u8BFB\u547D\u4E2D\u7387" : "\u4F1A\u8BDD\u7D2F\u8BA1\u547D\u4E2D\u7387", percent(result.hit)],
-    [live != null ? "\u751F\u6210\u4E2D TPS" : result.speed?.includesWait ? "\u56DE\u5408\u5E73\u5747 TPS\uFF08\u542B\u7B49\u5F85\uFF09" : result.previous ? "\u4E0A\u8F6E TPS" : "\u7ED3\u7B97 TPS", speedText]
+    [live != null ? "\u751F\u6210\u4E2D TPS" : result.speed?.includesWait ? "\u6B65\u9AA4\u5747\u901F\uFF08\u542B\u7B49\u5F85\uFF09" : result.previous ? "\u4E0A\u8F6E\u751F\u6210 TPS" : "\u751F\u6210 TPS", speedText]
   ]) {
     const item = element("div", label);
     item.append(element("strong", value));
     numbers.append(item);
   }
-  nodes.push(numbers, usageTable(state));
+  nodes.push(numbers, ...contextPanel(state), usageTable(state), ...timingPanel(state, result));
   if (!model && state.references?.length) nodes.push(definitions(state.references.map((r) => ["\u4E0A\u6B21\u540C\u6A21\u578B \xB7 " + r.model, numeric(r.tps) + " TPS" + (r.includesWait ? "\uFF08\u542B\u7B49\u5F85\uFF09" : "")])));
-  if ((state.persisted || state.warning) && !state.archived) nodes.push(button("\u66F4\u65B0\u5F53\u524D\u4F1A\u8BDD", () => readSelected()));
+  if (!state.archived) nodes.push(button("\u5237\u65B0\u5F53\u524D\u4F1A\u8BDD", () => readSelected()));
   if (!state.complete) {
     nodes.push(element("p", "\u5F53\u524D\u7EDF\u8BA1\u4EC5\u6DB5\u76D6\u5DF2\u8BFB\u53D6\u90E8\u5206\u3002", "bubble"));
     if (!state.archived) nodes.push(button("\u8BFB\u53D6\u66F4\u591A\u5386\u53F2\uFF08\u6700\u591A 4,000 \u6761\uFF09", () => readSelected(true)));
@@ -309,7 +396,7 @@ function draw() {
     [result.previous ? "\u4E0A\u8F6E\u7ED3\u7B97\u547D\u4E2D\u7387" : "\u7ED3\u7B97\u56DE\u5408\u547D\u4E2D\u7387", percent(result.turnHit)],
     ["\u6700\u8FD1\u8C03\u7528\u547D\u4E2D\u7387", percent(result.lastHit)],
     ["\u540C\u6A21\u578B\u547D\u4E2D\u7387\u53D8\u5316", Number.isFinite(result.hitChange) ? numeric(result.hitChange * 100) + " \u4E2A\u767E\u5206\u70B9" : "\u2014"],
-    ["\u9996 Token \u8017\u65F6", result.ttft == null ? "\u2014" : numeric(result.ttft / 1e3) + " \u79D2"],
+    ...result.timing?.ttft == null ? [["\u6700\u8FD1\u8C03\u7528\u9996\u5B57\u5EF6\u8FDF", result.ttft == null ? "\u2014" : numeric(result.ttft / 1e3) + " \u79D2"]] : [],
     ["\u52A0\u6743\u5E73\u5747 TPS", numeric(result.average)]
   ]));
   if (result.recentRates.length) {
@@ -325,7 +412,7 @@ function draw() {
     nodes.push(element("p", "\u6700\u8FD1\u8C03\u7528\u901F\u5EA6", "quiet"), spark);
   }
   nodes.push(element("p", "\u7F13\u5B58\u7387 = \u7F13\u5B58\u8BFB\u53D6 \xF7\uFF08\u672A\u7F13\u5B58\u8F93\u5165 + \u7F13\u5B58\u8BFB\u53D6 + \u7F13\u5B58\u5199\u5165\uFF09\u3002\u2248 TPS \u4E3A\u4F30\u7B97\u503C\uFF0C\u751F\u6210\u4E2D\u6309\u5B57\u7B26\u6298\u7B97\uFF0C\u7ED3\u675F\u540E\u6309\u4E0A\u62A5 Token \u7ED3\u7B97\u3002", "quiet"));
-  nodes.push(element("small", "\u66F4\u65B0\u4E8E " + new Date(state.at).toLocaleTimeString()));
+  nodes.push(element("small", "\u66F4\u65B0\u4E8E " + new Date(state.at).toLocaleTimeString()), diagnosticPanel(state, statusOpen));
   main.replaceChildren(...nodes);
 }
 var timer;
@@ -424,7 +511,7 @@ async function openMonitor(initial = false) {
 host.plugin.on("open-monitor", () => void openMonitor());
 host.plugin.on("export-updated", (event) => {
   if (!document.hidden && latest?.scope?.workspaceId === event.workspaceId && latest.session?.id === event.id && latest.scope.candidates.some((c) => c.id === latest.agentId && c.harness === event.harness))
-    void refresh(false, !latest.working && !latest.running);
+    void refresh(false, event.settled || !latest.working && !latest.running);
 });
 host.plugin.on("focus-changed", () => {
   if (document.hidden || latest?.scope?.mode === "manual" || !latest || !active) return;

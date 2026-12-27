@@ -12,17 +12,24 @@ export const exportedHarness = harness => harness === 'codex' || harness === 'an
 export const metricsHarness = harness => harness === 'opencode' || harness === 'opencode2' || exportedHarness(harness)
 export const harnessName = harness => ({ codex: 'Codex', antigravity: 'AGY', opencode: 'OpenCode', opencode2: 'OpenCode 2' })[harness]
 
-export function exportedReading(scope, id) {
+export function exportedReading(scope, id, snapshots) {
   const store = scope.metricsDirectory
   const label = harnessName(scope.harness)
   const codex = scope.harness === 'codex'
   const empty = { external: label, at: 0, summary: { hit: null, speed: null }, canFilter: false }
   // A newer read can legitimately show an older retained turn.
   if (codex) empty.readAt = Date.now()
-  const { sample: local, revertedAt, unavailable } = codex ? codexReceipt(id, scope.directory) : {}
+  const { sample: local, revertedAt, unavailable, limited, restored } = codex ?
+    codexReceipt(id, scope.directory, undefined, snapshots) : {}
+  if (codex) {
+    empty.sourceLabel = 'Codex 本地记录'
+    if (limited) empty.limited = true
+    if (restored) empty.restored = true
+  }
   if (unavailable) return { ...empty, note: '暂时无法核实这条 Codex 对话的当前记录。' }
   if (revertedAt && !local && !store) return { ...empty, note: '回退后暂无可用读数，等待下一次请求。' }
-  if (!local && (!store || !isAbsolute(store))) return { ...empty, note: scope.harness === 'codex' ? '尚未找到本对话的 Codex 用量记录，可在请求完成后刷新。' : '请在插件设置中指定采集器的私有指标目录。' }
+  if (!local && (!store || !isAbsolute(store))) return { ...empty, note: limited ? '已查到本次读取上限，尚无可核实的用量。' :
+    codex ? '尚未找到本对话的 Codex 用量记录，可在请求完成后刷新。' : '请在插件设置中指定采集器的私有指标目录。' }
   let row
   try { if (store && isAbsolute(store)) row = codex ? readCodexSnapshot(store, id) : readAgySnapshot(store, scope.directory, id) }
   catch { if (!local) return { ...empty, note: '暂时无法读取指标目录。' } }
@@ -32,6 +39,7 @@ export function exportedReading(scope, id) {
     if (row.observedAt <= revertedAt) row = undefined
     else if (row.tpsObservedAt <= revertedAt) row = { ...row, tps: null, tpsObservedAt: null }
   }
+  const remote = row
   if (local?.observedAt && (!row || local.observedAt >= row.observedAt)) {
     row = { ...row, observedAt: local.observedAt, lastRequestHit: local.lastRequestHit, current: local.current }
   }
@@ -47,7 +55,20 @@ export function exportedReading(scope, id) {
     current: { input: row.counts.input, cached: row.counts.cacheRead, output: row.counts.output },
     total: row.total, source: 'statusLine'
   }
-  return { ...empty, tokens, sessionHit: local?.sessionHit, at: Math.max(row.observedAt || 0, row.tpsObservedAt || 0), speedAt: row.tpsObservedAt,
+  const timing = {}
+  if (codex) {
+    if (remote && (!local || remote.observedAt > local.observedAt || remote.tps && remote.tpsObservedAt === row.tpsObservedAt))
+      empty.sourceLabel = local ? 'Codex 本地记录与遥测' : 'Codex 遥测'
+    if (local?.context && local.context.at >= (row.observedAt || 0)) empty.context = local.context
+    if (local?.tpsBasis === 'turn-average') {
+      timing.turn = local.tps
+      timing.turnAt = local.tpsObservedAt
+      timing.ttft = local.ttft
+    }
+    if (row.tpsBasis === 'first-output-window') timing.generation = row.tps
+    if (remote?.ttft != null && remote.observedAt >= (local?.tpsObservedAt || 0)) timing.ttft = remote.ttft
+  }
+  return { ...empty, tokens, timing, sessionHit: local?.sessionHit, at: Math.max(row.observedAt || 0, row.tpsObservedAt || 0), speedAt: row.tpsObservedAt,
     speedLabel: !codex ? '上次工作区间 TPS' : ({
       'turn-average': '上个回合平均 TPS（含等待）', 'turn-progress': '本回合平均 TPS（截至最近请求，含等待）',
       'request-interval': '最近两笔用量之间的 TPS（含等待）', 'first-output-window': '上次首笔输出至结束 TPS'
@@ -57,17 +78,19 @@ export function exportedReading(scope, id) {
 
 // Watch only the chosen receipt. The parent watch covers the first publication.
 // A synchronous read after installing each watch closes the read/subscribe gap.
-export function watchExport(scope, id, onChange) {
+export function watchExport(scope, id, onChange, snapshots) {
   const stopReceipt = watchReceipt(scope, id, onChange)
-  let receipt = scope.harness === 'codex' && codexReceipt(id, scope.directory)
+  let receipt = scope.harness === 'codex' && codexReceipt(id, scope.directory, undefined, snapshots)
   const stopLocal = scope.harness === 'codex' && watchLocalCodexUsage(id, scope.directory, next => {
     if (!isDeepStrictEqual(next, receipt)) {
       receipt = next
       onChange()
     }
-  })
+  }, undefined, snapshots)
   const stopAgy = scope.nativeAgy && watchLocalAgyUsage(id, onChange, undefined, scope.agyChat)
-  return () => { stopReceipt(); if (stopLocal) stopLocal(); if (stopAgy) stopAgy() }
+  const stop = () => { stopReceipt(); if (stopLocal) stopLocal(); if (stopAgy) stopAgy() }
+  stop.status = () => stopLocal ? stopLocal.status() : stopAgy ? 'events' : 'export'
+  return stop
 }
 
 function watchReceipt(scope, id, onChange) {

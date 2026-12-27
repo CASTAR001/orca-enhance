@@ -11,6 +11,25 @@ const message = (id, tokens, extra = {}) => ({ id, type: 'assistant', time: { cr
   model: { providerID: 'test', id: 'model' }, content: [], tokens: tokens || { input: 30, output: 80, reasoning: 20, cache: { read: 60, write: 10 } }, finish: 'stop', ...extra })
 const session = { data: { id: 'session-1', title: 'Test', location: { directory: '/project' } } }
 
+test('a pending user message or unfinished accounting cannot finalize the previous OpenCode reply', async () => {
+  const previous = message('prior')
+  const user = { id: 'ask', type: 'user', time: { created: 4500 } }
+  const next = message('new', null, { time: { created: 4600, firstToken: 4750, streamed: 6500 }, finish: undefined })
+  let latest = [user,previous]
+  const client = async (_, route) => route.endsWith('/message') ? { data: latest, cursor: { next: null } } : session
+  const read = createCollector()
+  const sample = () => read(client, 'session-1', '/project', abort())
+  assert.equal((await sample()).running,true)
+  latest = [next,user,previous]
+  const before = await sample()
+  assert.equal(before.running,true)
+  assert.equal(before.estimate,null)
+  next.time.completed = 6700
+  const done = await sample()
+  assert.equal(done.running,false)
+  assert.equal(done.summary.measuredAt,6700)
+})
+
 test('bridge has a read-only route allowlist and uses executable arguments without a shell', async () => {
   assert.throws(() => apiArguments('post', '/api/session'), /读取范围/)
   assert.throws(() => apiArguments('get', '/api/config'), /读取范围/)

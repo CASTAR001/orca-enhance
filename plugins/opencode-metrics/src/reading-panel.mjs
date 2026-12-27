@@ -1,0 +1,63 @@
+import { element as el, definitions, numeric, percent } from '../../../lib/panel.mjs'
+import { clockText, measurementDetails, origins, watchers } from '../../../lib/metrics-core/reading.mjs'
+
+const milliseconds = ms => ms < 1000 ? numeric(ms) + ' 毫秒' : numeric(ms / 1000) + ' 秒'
+
+export function contextPanel(state) {
+  const { used, limit } = state.context || {}
+  if (!Number.isSafeInteger(used) || used < 0 || !Number.isSafeInteger(limit) || limit <= 0) return []
+  const section = el('section', null, 'context-use')
+  const heading = el('div', null, 'row spread')
+  heading.append(el('h2', '上下文'), el('strong', percent(used / limit)))
+  const progress = el('progress')
+  progress.max = limit
+  progress.value = Math.min(used, limit)
+  progress.setAttribute('aria-label', '最近一次上报的上下文占用')
+  const note = '已用 ' + numeric(used) + ' / ' + numeric(limit) + ' · ' +
+    (used > limit ? '超出 ' + numeric(used - limit) : '剩余 ' + numeric(limit - used))
+  progress.setAttribute('aria-valuetext', note)
+  section.append(heading, progress, el('small', note))
+  return [section]
+}
+
+export function timingPanel(state, result = state.summary) {
+  const timing = state.timing || result?.timing
+  if (state.external === 'AGY') return []
+  const rows = []
+  const previous = result?.previous ? '上轮' : ''
+  // The primary number already covers the generation or the elapsed turn.
+  // Show the complementary timing only when it is independently measurable.
+  if (Number.isFinite(timing?.generation) && state.estimate != null)
+    rows.push([previous + '生成速度', numeric(timing.generation) + ' TPS'])
+  if (Number.isFinite(timing?.turn) && (!state.external || result.speed?.tps !== timing.turn || timing.generation != null))
+    rows.push([previous + '回合平均（含等待）', '≈ ' + numeric(timing.turn) + ' TPS'])
+  if (Number.isFinite(timing?.ttft))
+    rows.push([previous + '首字延迟', milliseconds(timing.ttft)])
+  if (!rows.length) return []
+  const section = el('section', null, 'timing')
+  section.append(definitions(rows))
+  return [section]
+}
+
+export function diagnosticPanel(state, open) {
+  const details = el('details', null, 'metrics-health')
+  details.open = open
+  const { source, coverage, at } = measurementDetails(state)
+  const { origin, watch, stale, snapshotError } = state.scope || {}
+  const rows = [
+    ['数据来源', source],
+    ['会话匹配', origins[origin] || '待确认'],
+    ['自动更新', watchers[watch] || '待确认'],
+    ['最近采样', clockText(at)],
+    ['数据完整性', coverage]
+  ]
+  if (state.restored) rows.push(['本地快照', '已核实并恢复'])
+  if (snapshotError) rows.push(['快照存取', '暂不可用'])
+  if (stale || state.warning && state.persisted) rows.push(['上次刷新', '读取失败，保留旧值'])
+  if (!state.context && state.external !== 'AGY') rows.push(['上下文', '未取得可靠的窗口和用量'])
+  if (state.external === 'Codex' && !state.timing?.generation)
+    rows.push(['生成速度', '缺少独立的生成区间'])
+  if (state.speedAt && state.speedAt !== at) rows.push(['速度采样', clockText(state.speedAt)])
+  details.append(el('summary', '指标状态'), definitions(rows))
+  return details
+}

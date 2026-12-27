@@ -20,6 +20,19 @@ test('aggregate token-weighted hits and duration-weighted visible plus reasoning
   assert.deepEqual(r.models, ['p/a', 'q/b'])
   assert.equal(r.totals.output, 120)
 })
+
+test('split generation, elapsed time including tools and first-token delay without inventing clocks', () => {
+  const r = summarize([prompt,a,b,idle])
+  assert.equal(r.timing.generation,50)
+  assert.equal(r.timing.turn,150000/(b.streamed-a.created))
+  assert.equal(r.timing.ttft,100)
+  assert.equal(r.measuredAt,b.streamed)
+  const noFirst = summarize([{...a,first:undefined,completed:2510}])
+  assert.equal(noFirst.timing.turn,48)
+  assert.equal(noFirst.timing.generation,undefined)
+  assert.equal(noFirst.timing.ttft,undefined)
+  assert.equal(summarize([a,b],{complete:false}).timing,undefined)
+})
 test('filters use a half-open time range and never report half a turn as its speed', () => {
   assert.equal(summarize([prompt, a, b, idle], { model: a.model }).speed, undefined)
   const r = summarize([prompt, a, b, idle], { since: b.created, until: b.created + 1 })

@@ -54,9 +54,11 @@ export function createCollector() {
     if (newest?.id !== lastMessage || identity !== key) toolLengths = new Map()
     lastMessage = newest?.id
     let estimate
-    const running = !newest?.error && !newest?.retry && newest?.type === 'assistant'
-      && !['completed', 'failed'].includes(newest.status) && newest.time.completed == null && newest.time.streamed == null
-    if (running && Array.isArray(newest.content)) {
+    // A user row can arrive before its assistant. The end of a stream can
+    // also precede final accounting. Neither should settle the prior turn.
+    const running = !newest?.error && !newest?.retry && !['completed', 'failed', 'cancelled'].includes(newest?.status) &&
+      (newest?.type === 'user' || newest?.type === 'assistant' && newest.time.completed == null)
+    if (running && newest.type === 'assistant' && newest.time.streamed == null && Array.isArray(newest.content)) {
       const tail = newest.content.at(-1)
       if (tail?.type !== 'tool' || tail.state?.status === 'streaming') {
         const safe = newest.content.filter(part =>

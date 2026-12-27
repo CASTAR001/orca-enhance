@@ -144,7 +144,8 @@ function completion({ fields, threadId, timestamp }) {
     totalOutput,
     reasoning,
     lastRequestHit: totalInput ? cacheRead / totalInput : null,
-    tps: null
+    tps: null,
+    ...count(fields.get("ttft_ms")) !== null && { ttft: count(fields.get("ttft_ms")) }
   };
 }
 function observeResponse(clock, { fields, timestamp }, sample) {
@@ -255,6 +256,7 @@ function readCodexSnapshot(store, id) {
     observedAt,
     lastRequestHit: saved.totalInput ? saved.cacheRead / saved.totalInput : null,
     current: { input: saved.totalInput, cached: saved.cacheRead, output: count(saved.totalOutput) },
+    ...count(saved.ttft) !== null && { ttft: count(saved.ttft) },
     tpsBasis: speed && saved.tpsBasis === "first-output-window" ? "first-output-window" : "response-window",
     tps: speed ? saved.tps : null,
     tpsObservedAt: speed ? saved.tpsObservedAt : null
@@ -272,6 +274,7 @@ function captureCodexSnapshot(store, sample) {
     totalInput: sample.totalInput,
     cacheRead: sample.cacheRead,
     totalOutput: count(sample.totalOutput),
+    ...count(sample.ttft) !== null && { ttft: count(sample.ttft) },
     tps: sample.tps ?? previous?.tps ?? null,
     tpsBasis: sample.tpsBasis ?? previous?.tpsBasis,
     tpsObservedAt: sample.tps != null ? sample.tpsObservedAt ?? at : previous?.tpsObservedAt ?? null

@@ -170,7 +170,7 @@ test('selecting a session reads on a miss, reuses its snapshot, and never publis
     offline = true
     assert.ok((await choose('C')).error)
     assert.equal(bar().text, '缓存 — · TPS —')
-    assert.match(bar().tooltip, /C/)
+    assert.match(bar().tooltip, /手动固定.*C.*读取失败/)
     assert.ok((await choose('B', false)).warning)
     assert.equal(bar().text, '缓存 0% · TPS 25')
     const restore = await request(h, 'sample', { localOnly: true, archive: { workspaceId: 'w', harness: 'opencode2', id: 'A' }, choice: { workspaceId: 'w' } })
@@ -523,6 +523,95 @@ test('first status click forces a source read and second opens, resetting on a c
     assert.equal((await request(h, 'take-open')).refresh, true)
     await Promise.all([click(), click()])
     assert.equal(opens.length, 2)
+  } finally { dispose() }
+})
+
+test('bar confirms an actual change, reports identical samples, expires and retains a failed read', async () => {
+  const h = harness(), opens = [], values = new Map([['s', 35]])
+  let now = 0, offline = false
+  const dispose = startMetrics(h.orca, { now: () => now, locate: async () => 'mock',
+    clientFactory: usageClient(values, () => { if (offline) throw Error('offline') }),
+    openPanel: async () => { opens.push(now); return true } })
+  const click = h.commands.get('metrics.click')
+  const bar = () => h.statuses.at(-1)
+  try {
+    await tick()
+    assert.equal((await request(h,'sample',{localOnly:true})).scope.origin,'inferred')
+    assert.equal(await click(), '暂无新读数')
+    assert.match(bar().tooltip, /推定.*OpenCode.*最近 35%.*累计 35%.*采样于/)
+    now += 3001
+    values.set('s',50)
+    assert.equal(await click(), '已刷新当前会话的指标')
+    assert.equal(opens.length, 0)
+    now += 3000
+    await click()
+    assert.deepEqual(opens,[6001])
+    offline = true
+    await click()
+    assert.match(bar().text,/读取失败.*50%/)
+    assert.match(bar().tooltip,/保留上次读数.*采样于/)
+    offline = false
+    now += 4000
+    assert.equal(await click(), '暂无新读数')
+    assert.doesNotMatch(bar().tooltip,/读取失败/)
+  } finally { dispose() }
+})
+
+test('status ahead of the roster follows only a known, unambiguous newer session', async () => {
+  const h = harness()
+  const a = { agent: 'opencode2', sessionId: 'a', state: 'done', stateStartedAt: 200 }
+  const b = { agent: 'opencode2', sessionId: 'b', state: 'done', stateStartedAt: 100 }
+  h.state.agents = [a,b]
+  const dispose = startMetrics(h.orca, { locate: async () => 'mock',
+    clientFactory: usageClient(new Map([['a',25],['b',70]])) })
+  const notify = async (id, at, state, receivedAt = at) => {
+    h.events.get('agent.status.changed')({ workspaceListId: 'w', workspaceId: 'alias',
+      sessionId: id, receivedAt, mainAgent: { state, stateStartedAt: at } })
+    await tick()
+  }
+  const selected = async () => (await request(h, 'sample')).session?.id
+  try {
+    await tick()
+    assert.equal(await selected(), 'a')
+    await notify('unknown', 210, 'working')
+    assert.equal(await selected(), 'a')
+    await notify('b', 220, 'working')
+    assert.equal(await selected(), 'b')
+    assert.match(h.statuses.at(-1).text, /70%/)
+    assert.equal(b.state, 'done')
+    await notify('b', 110, 'done', 230)
+    assert.equal(await selected(), 'b')
+    await notify('a', 240, 'working')
+    assert.equal(h.statuses.at(-1).text, '缓存 — · TPS —')
+    await notify('a', 250, 'done')
+    assert.equal(await selected(), 'b')
+    b.stateStartedAt = 270
+    await notify('a', 280, 'done')
+    assert.equal(await selected(), 'a')
+    await request(h, 'sample', { choice: { workspaceId: 'w', agentId: 'a' } })
+    await notify('b', 290, 'working')
+    assert.equal(await selected(), 'a')
+  } finally { dispose() }
+})
+
+test('a failed roster refresh never claims a new reading or re-reads the previous target', async () => {
+  const h = harness()
+  const reads = []
+  const dispose = startMetrics(h.orca, { locate: async () => 'mock',
+    clientFactory: usageClient(new Map([['s',35]]), () => reads.push(1)) })
+  try {
+    await tick()
+    const count = reads.length
+    const call = h.orca.host.call
+    h.orca.host.call = async (name, ...args) => {
+      if (name === 'agents.list') throw Error('offline')
+      return call(name,...args)
+    }
+    assert.match(await h.commands.get('metrics.click')(), /未能核实/)
+    assert.match(h.statuses.at(-1).text, /保留旧值.*35%/)
+    assert.equal(reads.length, count)
+    h.orca.host.call = call
+    assert.equal((await request(h,'sample')).scope.stale, false)
   } finally { dispose() }
 })
 

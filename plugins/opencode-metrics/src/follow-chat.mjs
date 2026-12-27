@@ -7,7 +7,7 @@ import { directoryKey, sessionKey } from '../../../lib/metrics-core/identity.mjs
 import { exportedHarness, exportedReading, metricsHarness as supports, watchExport } from './exports.mjs'
 const scopeKey = s => 'metrics.pin.' + createHash('sha256').update(JSON.stringify([s.workspaceId, directoryKey(s.directory), s.runtime])).digest('hex')
 const validId = id => typeof id === 'string' && /^[\w-]{1,180}$/.test(id)
-export function followChat(orca, { bar, checkpoints, background, read, notify, onReceipt, readExport = exportedReading, makeScope = scopeFrom, observeScope, agyChatFor }) {
+export function followChat(orca, { bar, checkpoints, snapshots, background, read, notify, onReceipt, readExport = exportedReading, makeScope = scopeFrom, observeScope, agyChatFor }) {
   let generation = 0, target, source, context, controller, stopped = false
   let clickRead, revision = 0
   let unwatch, prefsKey, pin, ready, writes = Promise.resolve()
@@ -49,7 +49,12 @@ export function followChat(orca, { bar, checkpoints, background, read, notify, o
       const bindingRevision = revision
       const refresh = async (changed = false) => {
         if (!stopped && bindingRevision === revision && bar.matches(current, next.id)) {
-          const receipt = await readExport(current, next.id)
+          let receipt
+          try { receipt = await readExport(current, next.id) }
+          catch {
+            if (bindingRevision === revision) void bar.unavailable(current, next.id)
+            return
+          }
           if (stopped || bindingRevision !== revision || !bar.matches(current, next.id)) return
           void bar.update(current, next.id, receipt)
           if (changed) onReceipt?.(current, next.id)
@@ -57,7 +62,7 @@ export function followChat(orca, { bar, checkpoints, background, read, notify, o
       }
       if (!same || !unwatch) {
         if (next.harness === 'codex') codexRefresh = () => refresh(true)
-        unwatch = watchExport(current, next.id, () => refresh(true))
+        unwatch = watchExport(current, next.id, () => refresh(true), snapshots)
         refresh()
         if (next.mode !== 'manual') notify?.()
       }
@@ -89,7 +94,7 @@ export function followChat(orca, { bar, checkpoints, background, read, notify, o
       background.sampled(current, next.id, data)
       await bar.update(current, next.id, data, ticket)
       if (!data.running && !next.working) await checkpoints.settle(current, next.id, data, ticket, signal)
-    } catch { /* Keep the bound chat's last verified snapshot on a failed refresh. */ }
+    } catch { if (!signal.aborted) void bar.unavailable(current, next.id) }
     finally { if (controller === own) controller = undefined }
   }
   function change(next) {
@@ -129,7 +134,10 @@ export function followChat(orca, { bar, checkpoints, background, read, notify, o
       const focus = resolveFocus(next, scope, pin, prior, supports)
       if (!focus && !pin && active && !supports(active.agent)) { clear(); return }
       void display(focus, scope)
-    } catch { /* The next host notification can retry. */ }
+    } catch {
+      if (!stopped && ticket === generation && target?.id) void bar.unavailable(source, target.id)
+      return false
+    }
   }
   async function setPin(scope, value) {
     if (stopped || context && scope.workspaceId !== context.workspaceId) return false
@@ -142,7 +150,7 @@ export function followChat(orca, { bar, checkpoints, background, read, notify, o
     pin = value
     const job = writes.then(() => orca.storage.set(key, JSON.stringify(value ?? null)))
     writes = job.catch(() => {})
-    if (value) void display({ ...value, mode: 'manual' }, scope, true)
+    if (value) void display(resolveFocus(context, scope, value, undefined, supports), scope, true)
     else { clear(); void change(context) }
     try { await job }
     catch (error) {
@@ -155,7 +163,7 @@ export function followChat(orca, { bar, checkpoints, background, read, notify, o
     }
     return true
   }
-  async function refreshSelected() {
+  async function refreshSelected(before) {
     const bound = source, selected = target
     if (!bound || !selected?.id) return '已刷新会话列表，再点可打开监控。'
     clickRead?.abort()
@@ -168,7 +176,8 @@ export function followChat(orca, { bar, checkpoints, background, read, notify, o
         own.signal.throwIfAborted()
         await bar.update(bound, id, result)
         onReceipt?.(bound, id)
-        return result.at ? '已刷新当前会话的指标' : '已检查当前会话，尚无速度采样。'
+        if (!result.at) return '已检查当前会话，尚无可核实的读数。'
+        return before === bar.fingerprint() ? '暂无新读数' : '已刷新当前会话的指标'
       }
       const ticket = checkpoints.begin()
       const data = await read(bound, id, own.signal)
@@ -177,8 +186,9 @@ export function followChat(orca, { bar, checkpoints, background, read, notify, o
       await bar.update(bound, id, data, ticket)
       if (!data.running && !selected.working) await checkpoints.settle(bound, id, data, ticket, own.signal)
       onReceipt?.(bound, id)
-      return '已刷新当前会话的指标'
+      return before === bar.fingerprint() ? '暂无新读数' : '已刷新当前会话的指标'
     } catch {
+      if (!own.signal.aborted) void bar.unavailable(bound, selected.id)
       return own.signal.aborted ? '会话已切换。' : '本次未能读取当前会话，再点可打开监控。'
     } finally { if (clickRead === own) clickRead = undefined }
   }
@@ -188,8 +198,10 @@ export function followChat(orca, { bar, checkpoints, background, read, notify, o
   }).catch(() => {})
   return {
     change, setPin, refreshSelected, revision: () => revision,
+    watchStatus: () => unwatch?.status?.() || (target?.working ? 'polling' : 'idle'),
     rosterChanged(ids, event) {
-      if (codexRefresh && ids.includes(source?.workspaceId) && target?.id === event?.sessionId && event.state === 'done') {
+      if (codexRefresh && ids.includes(source?.workspaceId) && target?.id === event?.sessionId &&
+          (event.mainAgent?.state ?? event.state) === 'done') {
         // A completed turn may reach the host shortly before Codex flushes the usage row.
         clearTimeout(settleTimer)
         settleTimer = setTimeout(codexRefresh, 1000)

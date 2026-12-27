@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { startBackground } from '../plugins/opencode-metrics/src/background.mjs'
 import { createCheckpoints } from '../plugins/opencode-metrics/src/checkpoints.mjs'
 
-function fixture(checkpoints) {
+function fixture(checkpoints, { delayUntil = 0, failUntil = 0, onSample, onUnavailable } = {}) {
   let now = 0,
     seq = 0
   const timers = new Map(),
@@ -27,6 +27,7 @@ function fixture(checkpoints) {
     { host, settings: { get: async () => ({}) } },
     {
       checkpoints,
+      onSample, onUnavailable,
       time: () => now,
       locate: async () => 'mock',
       later(f, ms) {
@@ -45,7 +46,8 @@ function fixture(checkpoints) {
           hold = null
           await fn()
         }
-        const running = row.state === 'working'
+        if (row.state !== 'working' && now < failUntil) throw Error('service not ready')
+        const running = row.state === 'working' || now < delayUntil
         return {
           cursor: { next: null },
           data: [
@@ -92,8 +94,8 @@ function fixture(checkpoints) {
     hold(fn) {
       hold = fn
     },
-    snapshot(id, ws) {
-      return monitor.snapshot({ workspaceId: ws, directory: '/' + ws, harness: 'opencode2' }, id)
+    snapshot(id, ws, working) {
+      return monitor.snapshot({ workspaceId: ws, directory: '/' + ws, harness: 'opencode2' }, id, working)
     },
     end(id) {
       const s = states.get(id)
@@ -170,9 +172,9 @@ test('a lagging roster, a working child and a delayed event cannot restart a fin
     const event = { workspaceId: 'one', workspaceListId: 'identity:one', sessionId: 's1', state: 'working' }
     h.monitor.changed({ ...event, mainAgent: { state: 'done' }, receivedAt: 200 })
     h.monitor.changed({ ...event, receivedAt: 100 })
-    await h.advance(3000)
+    await h.advance(11000)
     assert.equal(h.timers.size, 0)
-    assert.equal(h.reads.length, 3)
+    assert.equal(h.reads.length, 5)
     assert.equal(h.snapshot('s1', 'one'), null)
     h.monitor.changed({ ...event, receivedAt: 3500 })
     await h.advance(500)
@@ -180,6 +182,59 @@ test('a lagging roster, a working child and a delayed event cannot restart a fin
   } finally {
     h.monitor.dispose()
   }
+})
+
+test('OpenCode settles late results with bounded backoff, including temporary read failures', async () => {
+  for (const [delay, attempts] of [[0,1],[1200,2],[3000,3],[9000,4],[15000,4]]) {
+    const done = [], missed = []
+    const h = fixture(undefined, { delayUntil: 500 + delay, failUntil: delay === 9000 ? 2800 : 0,
+      onSample: (_, id, data, ticket, final) => { if (final) done.push(id) },
+      onUnavailable: (_, id) => missed.push(id) })
+    try {
+      h.add('s3', 'one')
+      await h.advance(500)
+      h.end('s3')
+      await h.advance(60000)
+      assert.deepEqual(h.reads.slice(1).map(r => r.at - 500), [100,1600,4100,10100].slice(0,attempts))
+      assert.equal(h.snapshot('s3', 'one')?.summary.speed?.tps, delay < 10000 ? 3 : undefined)
+      assert.deepEqual(done, delay < 10000 ? ['s3'] : [])
+      assert.deepEqual(missed, delay < 10000 ? [] : ['s3'])
+      assert.equal(h.timers.size, 0)
+    } finally { h.monitor.dispose() }
+  }
+})
+
+test('a second terminal event without an intervening working roster settles once and ignores a replay', async () => {
+  const done = []
+  const h = fixture(undefined, { onSample: (_, id, data, ticket, final) => { if (final) done.push(id) } })
+  try {
+    h.add('s3','one')
+    await h.advance(300)
+    h.end('s3')
+    await h.advance(500)
+    const complete = () => h.monitor.changed({ workspaceListId:'one', sessionId:'s3', state:'done', stateStartedAt:700 })
+    complete()
+    await h.advance(500)
+    complete()
+    await h.advance(60000)
+    assert.deepEqual(done,['s3','s3'])
+    assert.equal(h.timers.size,0)
+  } finally { h.monitor.dispose() }
+})
+
+test('a new working event cancels a still-pending final read of the old turn', async () => {
+  const done = []
+  const h = fixture(undefined, { onSample: (_, id, data, ticket, final) => { if (final) done.push(id) } })
+  try {
+    h.add('s3','one')
+    await h.advance(500)
+    h.end('s3')
+    h.hold(async () => h.monitor.changed({ workspaceListId: 'one', sessionId: 's3', state: 'working' }))
+    await h.advance(1000)
+    assert.deepEqual(done, [])
+    assert.equal(h.snapshot('s3','one',false), null)
+    assert.equal(h.snapshot('s3','one',true)?.session.id, 's3')
+  } finally { h.monitor.dispose() }
 })
 
 test('focus reserves a slot among six active sessions and accelerates only that session', async () => {

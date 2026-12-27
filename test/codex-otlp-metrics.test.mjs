@@ -142,6 +142,9 @@ test('WebSocket speed excludes prewarm and requires a matching thread first-outp
   ]) {
     const sample = createCodexRequestMetrics(A).ingest(batch(...records))
     assert.equal(sample.tps, tps)
-    if (tps) assert.equal(sample.tpsBasis, 'first-output-window')
+    if (tps) {
+      assert.equal(sample.tpsBasis, 'first-output-window')
+      assert.equal(sample.ttft, 100)
+    }
   }
 })

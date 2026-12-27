@@ -8,6 +8,7 @@ import { createSource } from './source.mjs'
 import { openPluginPanel } from '../../../lib/open-plugin-panel.mjs'
 import { followChat } from './follow-chat.mjs'
 import { statusWorkspaceIds } from '../../../lib/metrics-core/identity.mjs'
+import { createCodexSnapshots } from '../../../lib/metrics-core/codex-snapshots.mjs'
 import { summarize } from '../../../session-metrics/src/metrics.js'
 
 function priorRates(records, id, model) {
@@ -45,32 +46,45 @@ async function readMetricScope(host, signal, makeScope) {
 }
 
 let stop
-export function startMetrics(orca, { clientFactory = createClient, locate = executable, openPanel = openPluginPanel } = {}) {
+export function startMetrics(orca, { clientFactory = createClient, locate = executable, openPanel = openPluginPanel,
+  now = () => performance.now() } = {}) {
   let binding, workspaceId, selected, selectedSession, inflight
   let controller = new AbortController(), lastData, choosing
   const handles = []
   const receiver = manageCodexReceiver(orca)
   const checkpoints = createCheckpoints(orca.storage)
+  const snapshots = createCodexSnapshots(orca.storage)
   const bar = createMetricsBar(orca.host)
   const read = createSource({ clientFactory, locate, checkpoints })
-  const background = startBackground(orca, { read, checkpoints, onSample: bar.update })
+  const background = startBackground(orca, { read, checkpoints, onUnavailable: bar.unavailable,
+    onSample(source, id, data, ticket, final) {
+      void bar.update(source, id, data, ticket)
+      if (final && bar.matches(source, id)) receiptChanged(source, id, true)
+    } })
   void bar.clear()
-  const receiptChanged = (source, id) => orca.panels.post('export-updated', { workspaceId: source.workspaceId, harness: source.harness, id })
+  const receiptChanged = (source, id, settled = false) => orca.panels.post('export-updated', { workspaceId: source.workspaceId, harness: source.harness, id, settled })
   const native = createNativeAgy(orca, (source, id) => {
     const bound = { ...source, harness: 'antigravity' }
     if (bar.matches(bound, id)) void readExport(bound, id).then(data => bar.update(bound, id, data))
     receiptChanged(bound, id)
   })
   async function makeScope(ctx, workspaces, agents) {
+    await snapshots.ready
+    agents = background.projectAgents(ctx.workspaceId, agents)
     const scope = scopeFrom(ctx, workspaces, agents, metricsHarness)
     if (!scope.directory || !agents.some(a => a.agent === 'antigravity' && !a.sessionId && !a.terminalId)) return scope
     return scopeFrom(ctx, workspaces, await native.restoreRoster(ctx.workspaceId, agents), metricsHarness)
   }
-  const readExport = (source, id, force, panelSignal) => native.reading(source, id, exportedReading(source, id), force, panelSignal)
-  const follow = followChat(orca, { bar, checkpoints, background, read,
+  const readExport = (source, id, force, panelSignal) => native.reading(source, id, exportedReading(source, id, snapshots), force, panelSignal)
+  const follow = followChat(orca, { bar, checkpoints, snapshots, background, read,
     makeScope, readExport, observeScope: native.observe, agyChatFor: native.chatFor, onReceipt: receiptChanged,
     notify: () => orca.panels.post('focus-changed', {}) })
   let opening, openIntent, clickNumber = 0
+  function describe(scope) {
+    const target = follow.current(scope)
+    return { mode: follow.mode(scope), origin: target?.mode, recent: target?.recentState,
+      watch: follow.watchStatus(), stale: bar.stale(), snapshotError: target?.harness === 'codex' && snapshots.failed() }
+  }
   function invalidate(reset) {
     controller.abort(); controller = new AbortController(); inflight = undefined
     if (reset) {
@@ -104,9 +118,8 @@ export function startMetrics(orca, { clientFactory = createClient, locate = exec
     await follow.ready()
     signal.throwIfAborted()
     const identity = { ...scope, runtime }
-    scope.mode = follow.mode(identity)
+    Object.assign(scope, describe(identity))
     const current = follow.current(identity)
-    if (current?.mode === 'recent') scope.recent = current.recentState
     if (!choice && !archive && current?.archived) archive = { ...current, workspaceId: scope.workspaceId }
     const archives = localOnly || archive ? [] : lastData?.scope.workspaceId === scope.workspaceId ? lastData.archives || [] : []
     if (scope.directory && (localOnly || archive)) {
@@ -165,8 +178,7 @@ export function startMetrics(orca, { clientFactory = createClient, locate = exec
     async function pinSelected() {
       if (!await follow.setPin(source, { id, harness: agent.harness, terminal: agent.terminalId || null,
         archived: !!archived })) throw Error('工作区已切换。')
-      scope.mode = follow.mode(identity)
-      delete scope.recent
+      Object.assign(scope, describe(identity))
       signal.throwIfAborted()
     }
     if (exportedHarness(agent.harness)) {
@@ -183,7 +195,7 @@ export function startMetrics(orca, { clientFactory = createClient, locate = exec
     // A terminal-only choice has no host proof of its provider session yet.
     const verifyBeforePin = wantsPin && !agent.sessionId && !saved?.summary
     if (wantsPin && !verifyBeforePin) await pinSelected()
-    if (choice && !localOnly && saved?.summary) await bar.update(source, id, saved)
+    if (choice && !localOnly && saved?.summary) await bar.update(source, id, { ...saved, persisted: true })
     signal.throwIfAborted()
     if (localOnly) {
       const records = await checkpoints.list(source)
@@ -219,6 +231,7 @@ export function startMetrics(orca, { clientFactory = createClient, locate = exec
       }
     } catch (error) {
       signal.throwIfAborted()
+      void bar.unavailable(source, id, ticket)
       const saved = await checkpoints.lookup(source, id)
       signal.throwIfAborted()
       if (!saved?.summary) return { scope, agentId: agent.id, ...failure(error) }
@@ -273,27 +286,37 @@ export function startMetrics(orca, { clientFactory = createClient, locate = exec
     opening = task
     try { return await task } finally { if (opening === task) opening = undefined }
   }
-  let armed, clickQueue = Promise.resolve(), disposed = false
+  let armed, expiry, clickQueue = Promise.resolve(), disposed = false
+  function disarm() {
+    clearTimeout(expiry)
+    armed = undefined
+    bar.arm(false)
+  }
   function clickBar() {
+    const clicked = now()
     // Serialize classification, not the provider read. A fast second click can open the pane.
     const action = clickQueue.then(async () => {
       const ctx = await orca.host.call('workspace.readContext')
       if (!ctx?.workspaceId || disposed) return {}
-      await follow.change(ctx)
+      const before = bar.fingerprint()
+      const observed = await follow.change(ctx)
       if (disposed || (await orca.host.call('workspace.readContext'))?.workspaceId !== ctx.workspaceId) return {}
       const key = JSON.stringify([ctx.workspaceId, follow.revision()])
-      if (armed === key) {
-        armed = undefined
-        bar.arm(false)
+      if (armed?.key === key && clicked - armed.clicked <= 3000) {
+        disarm()
         return { result: openMonitor() }
       }
-      armed = key
+      clearTimeout(expiry)
+      const press = armed = { key, clicked }
+      expiry = setTimeout(disarm, 3000)
       bar.arm(true)
       bar.feedback('正在刷新')
-      const result = follow.refreshSelected().then(message => {
-        if (armed === key && !disposed && key === JSON.stringify([ctx.workspaceId, follow.revision()])) {
-          bar.feedback(message === '已刷新当前会话的指标' ? '已刷新'
-            : message.startsWith('已刷新会话列表') ? '待选会话' : '暂未取得新读数', 1800)
+      const result = (observed === false ? Promise.resolve('本次未能核实会话，再点可打开监控。') :
+        follow.refreshSelected(before)).then(async message => {
+        if (armed === press && !disposed && key === JSON.stringify([ctx.workspaceId, follow.revision()])) {
+          await bar.feedback(message === '已刷新当前会话的指标' ? '已刷新'
+            : message.startsWith('已刷新会话列表') ? '待选会话' : message === '暂无新读数' ? message :
+              bar.stale() ? '读取失败，保留旧值' : '暂未取得新读数', 1800)
         }
         return message
       })
@@ -328,7 +351,12 @@ export function startMetrics(orca, { clientFactory = createClient, locate = exec
     const task = sample(signal, input?.fullHistory === true, input?.localOnly === true, input?.archive, input?.filter, input?.choice, input?.pin !== false, input?.fromBar === true, input?.workspaceId)
     inflight = task
     if (input?.choice) choosing = task
-    try { return await task } catch (error) { return signal.aborted ? { cancelled: true } : failure(error) }
+    try {
+      const result = await task
+      if (result.scope && result.session && result.scope.workspaceId === workspaceId)
+        result.scope.stale = bar.stale()
+      return result
+    } catch (error) { return signal.aborted ? { cancelled: true } : failure(error) }
     finally {
       if (inflight === task) inflight = undefined
       if (choosing === task) choosing = undefined
@@ -368,9 +396,9 @@ export function startMetrics(orca, { clientFactory = createClient, locate = exec
     if (!choosing) invalidate(false)
   }), handlePanel('roster', async (_, context) => {
     const scope = await readMetricScope(orca.host, context.signal, makeScope)
-    return { ...scope, mode: follow.mode({ ...scope, runtime: (await orca.settings.get()).cliPath || '' }) }
+    return { ...scope, ...describe({ ...scope, runtime: (await orca.settings.get()).cliPath || '' }) }
   }))
-  return () => { disposed = true; native.dispose(); void receiver.dispose(); follow?.dispose(); background.dispose(); controller.abort(); handles.forEach(handle => handle.dispose()) }
+  return () => { disposed = true; clearTimeout(expiry); native.dispose(); void receiver.dispose(); follow?.dispose(); background.dispose(); controller.abort(); handles.forEach(handle => handle.dispose()) }
 }
 export default function activate(orca) {
   stop = startMetrics(orca)

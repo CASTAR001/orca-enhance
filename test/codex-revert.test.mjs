@@ -8,6 +8,8 @@ import { captureCodexSnapshot } from '../lib/metrics-core/codex-otlp.mjs'
 import { rolloutPaths } from '../lib/metrics-core/codex-rollout.mjs'
 import { createMetricsBar } from '../lib/metrics-core/status-bar.mjs'
 import { exportedReading, watchExport } from '../plugins/opencode-metrics/src/exports.mjs'
+import { createCodexSnapshots } from '../lib/metrics-core/codex-snapshots.mjs'
+import { codexReceipt } from '../lib/metrics-core/codex-local-usage.mjs'
 
 const epoch = Date.parse('2026-12-07T23:59:40Z')
 const uuid = ms => (epoch + ms).toString(16).padStart(12, '0').replace(/^(.{8})/, '$1-') + '-71c3-b333-123456789abc'
@@ -65,6 +67,79 @@ function fixture(t, wal = true, home = mkdtempSync(join(tmpdir(), 'metrics-rever
   }
   return { home, index, scope, db, old, read, values, select, write }
 }
+
+test('private numeric snapshot resumes only a verified file and never survives a revert or lock', async t => {
+  const f = fixture(t, false)
+  let raw, writes = 0
+  const storage = { get: async () => raw, set: async (_, value) => { raw = value; writes++ } }
+  const reload = async () => {
+    const snapshots = createCodexSnapshots(storage)
+    await snapshots.ready
+    const result = codexReceipt(id, cwd, f.home, snapshots)
+    await snapshots.settled()
+    return result
+  }
+  const initial = await reload()
+  assert.equal(initial.sample.tps, 20)
+  assert.equal(writes, 1)
+  for (const marker of [id, cwd, f.home, 'turn-4', '合成']) assert.ok(!raw.includes(marker))
+  assert.equal((await reload()).restored, true)
+  appendFileSync(f.old, line(7,'response_item',{text:'synthetic'}))
+  assert.equal((await reload()).sample.lastRequestHit, .4)
+  assert.equal(writes, 1)
+  f.db.exec('BEGIN EXCLUSIVE')
+  assert.equal((await reload()).sample, undefined)
+  f.db.exec('ROLLBACK')
+  f.select(f.write(replacement, meta(base)))
+  assert.equal((await reload()).sample.lastRequestHit, .8)
+  f.select(f.write(later, meta()))
+  assert.equal((await reload()).sample, undefined)
+  f.select(f.old)
+  const bad = JSON.parse(raw)
+  bad[0][1].usage.current.input = '123'
+  raw = JSON.stringify(bad)
+  assert.ok(!(await reload()).restored)
+  assert.equal(writes, 2)
+  f.db.exec('UPDATE threads SET archived=1')
+  assert.equal((await reload()).sample, undefined)
+})
+
+test('a retained long prefix can recover a turn beyond 1 MiB without using the discarded tail', t => {
+  const f = fixture(t)
+  const retained = first + line(4, 'response_item', { text: 'x'.repeat(1100000) })
+  writeFileSync(f.old, retained + turn(5,40,40,60,120))
+  const cutoff = boundary(id,retained,5)
+  f.select(f.write(replacement, meta(cutoff)))
+  assert.deepEqual(f.values(), [.8,.8,10])
+  f.select(f.write(later, meta({ ...cutoff, end_ordinal_exclusive: 6 })))
+  assert.deepEqual(f.values(), [null,undefined,undefined])
+})
+
+test('storage read failure must not replace snapshots and a fresh request ends restored mode', async t => {
+  const f = fixture(t)
+  let raw, writes = 0
+  const load = async get => {
+    const snapshots = createCodexSnapshots({ get, set(_,value) { raw=value; writes++ } })
+    await snapshots.ready
+    const read = () => codexReceipt(id,cwd,f.home,snapshots)
+    read()
+    await snapshots.settled()
+    return { read, snapshots }
+  }
+  const failed = await load(() => { throw Error('unavailable') })
+  assert.ok(failed.snapshots.failed())
+  assert.equal(failed.read().sample.lastRequestHit,.4)
+  assert.equal(writes,0)
+  await load(() => undefined)
+  const { read } = await load(() => raw)
+  assert.equal(read().restored,true)
+  assert.equal(writes,1)
+  const [begin, step] = turn(7,30,20,80,150).split('\n')
+  appendFileSync(f.old,begin+'\n'+step+'\n')
+  assert.equal(read().restored,false)
+  assert.equal(read().sample.lastRequestHit,.3)
+  assert.equal(writes,1)
+})
 
 test('panel token counts use Codex snapshots, including the retained prefix after undo', t => {
   const f = fixture(t)

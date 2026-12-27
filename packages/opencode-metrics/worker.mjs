@@ -27,7 +27,7 @@ var canonical = (p) => directoryKey(realpathSync(p));
 var insideHome = (p, home) => directoryKey(join(canonical(home), relative(home, p))) === canonical(p);
 function watchLocalEntries(files, home, onChange) {
   const handles = /* @__PURE__ */ new Map();
-  let timer, closed = false;
+  let timer, closed = false, expected = 0;
   function attach() {
     const wanted = /* @__PURE__ */ new Map();
     const entries = typeof files === "function" ? files(schedule) : files;
@@ -53,6 +53,7 @@ function watchLocalEntries(files, home, onChange) {
         dir = dirname(dir);
       }
     }
+    expected = wanted.size;
     for (const [path, entry] of handles) {
       const next = wanted.get(path);
       if (!next || entry.stat.dev !== next.stat.dev || entry.stat.ino !== next.stat.ino) {
@@ -92,11 +93,13 @@ function watchLocalEntries(files, home, onChange) {
   }
   attach();
   if (handles.size) schedule();
-  return () => {
+  const stop2 = () => {
     closed = true;
     clearTimeout(timer);
     for (const { handle } of handles.values()) handle.close();
   };
+  stop2.status = () => closed || !handles.size ? "manual" : handles.size < expected ? "partial" : "watching";
+  return stop2;
 }
 
 // lib/metrics-core/codex-rollout.mjs
@@ -162,10 +165,77 @@ function currentRollout(home, id) {
   }
 }
 
+// lib/metrics-core/codex-snapshots.mjs
+import { createHash } from "node:crypto";
+var key = "metrics.codex.completed.v1";
+var maximum = 32;
+var integer = (n) => Number.isSafeInteger(n) && n >= 0;
+var validCounts = (row) => row && integer(row.input) && row.input > 0 && integer(row.cached) && row.cached <= row.input && (row.output === null || integer(row.output));
+var fields = (value, keys2) => value && Object.keys(value).every((k) => keys2.includes(k));
+var counts = (row) => validCounts(row) && fields(row, ["input", "cached", "output"]);
+var ratio = (row) => row ? row.cached / row.input : null;
+function valid(record) {
+  if (!fields(record, ["offset", "boundary", "at", "usage", "finished", "total", "context", "size", "mtime"])) return false;
+  const { offset, boundary, at, usage, finished, total, context, size, mtime } = record;
+  if (![offset, boundary, at, total, size].every(integer) || !offset || offset >= boundary || boundary > size || !Number.isFinite(mtime)) return false;
+  if (!fields(usage, ["observedAt", "lastRequestHit", "sessionHit", "current", "total"]) || !integer(usage.observedAt) || !counts(usage.current) || usage.total !== null && !counts(usage.total) || usage.lastRequestHit !== ratio(usage.current) || usage.sessionHit !== ratio(usage.total)) return false;
+  if (context !== void 0 && !(fields(context, ["used", "limit", "at"]) && integer(context.used) && integer(context.limit) && context.limit > 0 && integer(context.at))) return false;
+  return fields(finished, ["tps", "tpsStartedAt", "tpsObservedAt", "tpsBasis", "ttft"]) && finished.tpsBasis === "turn-average" && finished.tpsObservedAt === at && Number.isFinite(finished.tpsStartedAt) && finished.tpsStartedAt < at && Number.isFinite(finished.tps) && finished.tps > 0 && (finished.ttft === void 0 || integer(finished.ttft));
+}
+function snapshotKey(path, directory, stat) {
+  return createHash("sha256").update(JSON.stringify([path, directory, stat.dev, stat.ino, stat.birthtimeMs])).digest("hex");
+}
+function createCodexSnapshots(storage) {
+  const entries = /* @__PURE__ */ new Map();
+  let writing, dirty = false, failed = false, loaded = false;
+  const ready = Promise.resolve().then(() => storage.get(key)).then((raw) => {
+    loaded = true;
+    if (!raw) return;
+    const rows = JSON.parse(raw);
+    if (!Array.isArray(rows)) throw Error("invalid snapshot");
+    for (const row of rows.slice(-maximum)) {
+      if (Array.isArray(row) && typeof row[0] === "string" && /^[a-f0-9]{64}$/.test(row[0]) && valid(row[1]))
+        entries.set(row[0], row[1]);
+    }
+  }).catch(() => {
+    failed = true;
+  });
+  async function flush() {
+    while (dirty) {
+      dirty = false;
+      try {
+        await storage.set(key, JSON.stringify([...entries]));
+        failed = false;
+      } catch {
+        failed = true;
+      }
+    }
+    writing = void 0;
+  }
+  return {
+    ready,
+    failed: () => failed,
+    settled: () => writing,
+    get: (id) => entries.get(id),
+    save(id, checkpoint, stat) {
+      const record = { ...checkpoint, size: stat.size, mtime: stat.mtimeMs };
+      if (!loaded || !valid(record)) return;
+      const old = entries.get(id);
+      if (old?.at === record.at && old.boundary === record.boundary && old.offset === record.offset && JSON.stringify(old.usage) === JSON.stringify(record.usage) && JSON.stringify(old.finished) === JSON.stringify(record.finished) && JSON.stringify(old.context) === JSON.stringify(record.context)) return;
+      entries.delete(id);
+      entries.set(id, record);
+      if (entries.size > maximum) entries.delete(entries.keys().next().value);
+      dirty = true;
+      writing ??= Promise.resolve().then(flush);
+    }
+  };
+}
+
 // lib/metrics-core/codex-local-usage.mjs
 var tailLimit = 1024 * 1024;
+var recoveryLimit = 8 * tailLimit;
 var cache = /* @__PURE__ */ new Map();
-var eventPrefix = /^\s*\{\s*"timestamp"\s*:\s*"[^"]+"\s*,\s*(?:"ordinal"\s*:\s*\d+\s*,\s*)?"type"\s*:\s*"event_msg"\s*,\s*"payload"\s*:\s*\{\s*"type"\s*:\s*"(token_count|task_started|task_complete|turn_aborted)"/;
+var eventPrefix = /^\s*\{\s*"timestamp"\s*:\s*"[^"]+"\s*,\s*(?:"ordinal"\s*:\s*\d+\s*,\s*)?"type"\s*:\s*"event_msg"\s*,\s*"payload"\s*:\s*\{\s*"type"\s*:\s*"(token_count|task_started|task_complete|turn_aborted|context_compacted)"/;
 var cwdField = /,"cwd":("(?:[^"\\]|\\.)*")/;
 function codexHome() {
   const root = process.env.CODEX_HOME || join3(homedir(), ".codex");
@@ -202,9 +272,13 @@ function speed(output, ms, at, basis) {
 }
 function applyUsage(state, info, at) {
   const last = info?.last_token_usage, total = info?.total_token_usage;
+  const used = last?.total_tokens, limit2 = info?.model_context_window;
+  const prior = state.usage;
+  const unchanged = prior?.total && prior.total.input === total?.input_tokens && prior.total.cached === total.cached_input_tokens && prior.total.output === total.output_tokens && prior.current.input === last?.input_tokens && prior.current.cached === last.cached_input_tokens && prior.current.output === last.output_tokens;
+  state.context = Number.isSafeInteger(used) && used >= 0 && Number.isSafeInteger(limit2) && limit2 > 0 ? { used, limit: limit2, at: unchanged && state.context?.used === used && state.context.limit === limit2 ? state.context.at : at } : void 0;
   const hit = fraction(last);
-  if (hit !== null) {
-    const counts = (usage) => ({
+  if (hit !== null && !unchanged) {
+    const counts2 = (usage) => ({
       input: usage.input_tokens,
       cached: usage.cached_input_tokens,
       output: Number.isSafeInteger(usage.output_tokens) && usage.output_tokens >= 0 ? usage.output_tokens : null
@@ -213,8 +287,8 @@ function applyUsage(state, info, at) {
       lastRequestHit: hit,
       sessionHit: fraction(total),
       observedAt: at,
-      current: counts(last),
-      total: fraction(total) === null ? null : counts(total)
+      current: counts2(last),
+      total: fraction(total) === null ? null : counts2(total)
     };
   }
   const output = total?.output_tokens, step = last?.output_tokens;
@@ -245,6 +319,10 @@ function readEvents(buf, start, state) {
     if (!kind) continue;
     const at = Date.parse(/"timestamp"\s*:\s*"([^"]+)"/.exec(header)?.[1]);
     if (!Number.isFinite(at) || at <= 0) continue;
+    if (kind === "context_compacted") {
+      state.context = void 0;
+      continue;
+    }
     if (kind === "token_count") {
       if (line.length > 65536) continue;
       try {
@@ -262,9 +340,23 @@ function readEvents(buf, start, state) {
     } else {
       if (kind === "task_complete" && id && state.turn?.id === id) {
         const suffix = line.subarray(Math.max(0, line.length - 200)).toString("utf8");
-        const duration = /,"duration_ms":(\d+)(?:,"time_to_first_token_ms":(?:\d+|null))?\}\}\s*$/.exec(suffix);
+        const duration = /,"duration_ms":(\d+)(?:,"time_to_first_token_ms":(\d+|null))?\}\}\s*$/.exec(suffix);
         const ms = duration ? Number(duration[1]) : at - state.turn.start;
-        state.finished = speed(state.turn.output, ms, at, "turn-average") || state.finished;
+        const measured = speed(state.turn.output, ms, at, "turn-average");
+        if (measured) {
+          const first = Number(duration?.[2]);
+          if (Number.isSafeInteger(first) && first >= 0 && first <= ms) measured.ttft = first;
+          state.finished = measured;
+          if (state.usage) state.checkpoint = {
+            offset: start + pos,
+            boundary: start + end + 1,
+            at,
+            usage: state.usage,
+            context: state.context,
+            finished: measured,
+            total: state.total
+          };
+        }
       } else if (kind === "task_complete" && state.live?.tpsBasis === "request-interval") {
         state.finished = state.live;
       }
@@ -293,7 +385,7 @@ function withRollout(path, home, read) {
   }
 }
 function retainedState(base, home, id, directory) {
-  let remaining = tailLimit;
+  let remaining = recoveryLimit;
   const visited = /* @__PURE__ */ new Set();
   while (base && remaining > 0 && visited.size < 16 && !visited.has(base.rollout)) {
     if (!Number.isSafeInteger(base.offset) || base.offset <= 0 || !Number.isSafeInteger(base.ordinal)) break;
@@ -302,17 +394,11 @@ function retainedState(base, home, id, directory) {
     for (const path of rolloutPaths(home, id, base.rollout)) {
       segment = withRollout(path, home, (fd, stat) => {
         if (base.offset > stat.size || !ownsSession(fd, id, directory, base.offset)) return;
-        const start = Math.max(0, base.offset - remaining);
-        const buf = bytes(fd, start, base.offset - start);
-        if (buf.length !== base.offset - start || buf.at(-1) !== 10) return;
-        const last = buf.lastIndexOf(10, buf.length - 2) + 1;
-        const ordinal = /^\{"timestamp":"[^"]+","ordinal":(\d+),/.exec(buf.toString("utf8", last, last + 128));
-        if (!ordinal || Number(ordinal[1]) + 1 !== base.ordinal) return;
-        remaining -= buf.length;
-        const state = {};
-        readEvents(buf, start, state);
-        const { usage, finished, total } = state;
-        if (usage || finished) return { state: { usage, finished, total } };
+        const { state, length, ordinal, limited } = recent(fd, base.offset, 0, {}, remaining);
+        remaining -= length;
+        if (ordinal !== base.ordinal - 1) return limited ? { state: { limited } } : void 0;
+        const { usage, finished, total, context } = state;
+        if (usage || finished || limited) return { state: { usage, finished, total, context, limited } };
         return { base: historyBase(fd, base.offset) };
       });
       if (segment) break;
@@ -322,28 +408,79 @@ function retainedState(base, home, id, directory) {
   }
   return {};
 }
-function readCurrent(fd, stat, path, id, directory, home, head) {
+function verifiedSnapshot(fd, stat, saved) {
+  if (!saved || stat.size < saved.size || stat.size === saved.size && stat.mtimeMs !== saved.mtime || bytes(fd, saved.boundary - 1, 1)[0] !== 10 || bytes(fd, saved.offset - 1, 1)[0] !== 10) return;
+  const header = bytes(fd, saved.offset, Math.min(256, saved.boundary - saved.offset)).toString("utf8");
+  if (eventPrefix.exec(header)?.[1] !== "task_complete" || Date.parse(/"timestamp"\s*:\s*"([^"]+)"/.exec(header)?.[1]) !== saved.at) return;
+  return saved;
+}
+function recent(fd, size, boundary, seed, retainedBudget) {
+  const floor = Math.max(0, boundary - 1, size - (retainedBudget ?? recoveryLimit));
+  let end = size, span = tailLimit, buf;
+  for (; ; ) {
+    const start = Math.max(floor, size - span);
+    const chunk = bytes(fd, start, end - start);
+    if (chunk.length !== end - start) throw Error("rollout changed");
+    buf = buf ? Buffer.concat([chunk, buf]) : chunk;
+    const contiguous = start <= boundary;
+    const state = contiguous ? { ...seed, turn: seed.turn && { ...seed.turn } } : {};
+    readEvents(buf, start, state);
+    if (start === floor || state.usage && state.finished?.tpsBasis === "turn-average") {
+      const last = buf.lastIndexOf(10);
+      let ordinal;
+      if (retainedBudget && buf.at(-1) === 10) {
+        const pos = buf.lastIndexOf(10, buf.length - 2) + 1;
+        const match = /^\{"timestamp":"[^"]+","ordinal":(\d+),/.exec(buf.toString("utf8", pos, pos + 128));
+        if (match && (pos || !start)) ordinal = Number(match[1]);
+      }
+      if (!contiguous && !state.usage && seed.usage) state.usage = seed.usage;
+      if (!contiguous && !state.finished && seed.finished) state.finished = seed.finished;
+      return {
+        state,
+        ordinal,
+        length: buf.length,
+        boundary: last >= 0 ? start + last + 1 : contiguous ? boundary : size,
+        limited: !contiguous && (!state.usage || !state.finished || !state.checkpoint)
+      };
+    }
+    end = start;
+    span *= 2;
+  }
+}
+function readCurrent(fd, stat, path, id, directory, home, head, snapshots2) {
   if (head.legacyOnly && /"ordinal"\s*:/.test(bytes(fd, 0, 128).toString("utf8").split("\n", 1)[0]))
     return { unavailable: true };
-  const key = JSON.stringify([path, directory]);
-  const prev = cache.get(key);
+  const key2 = JSON.stringify([path, directory]);
+  const prev = cache.get(key2);
   const same = prev && prev.dev === stat.dev && prev.ino === stat.ino && prev.birth === stat.birthtimeMs;
-  if (same && prev.size === stat.size && prev.mtime === stat.mtimeMs) return { sample: prev.sample };
-  const append = same && stat.size > prev.size;
+  const warm = same && (!snapshots2 || prev.snapshots === snapshots2);
+  if (warm && prev.size === stat.size && prev.mtime === stat.mtimeMs) return prev.receipt;
+  const append = warm && stat.size > prev.size;
   if (!append && !ownsSession(fd, id, directory)) return;
-  const start = Math.max(0, stat.size - tailLimit, append ? prev.boundary - 1 : 0);
-  const buf = bytes(fd, start, stat.size - start);
-  const contiguous = append && start <= prev.boundary;
-  let state = append ? prev.state : {};
-  if (!append && head.revertedAt) state = retainedState(historyBase(fd, stat.size), home, id, directory);
-  if (!contiguous && (append || start)) state = { usage: state.usage, finished: state.finished };
-  readEvents(buf, start, state);
+  const diskKey = snapshots2 && snapshotKey(path, directory, stat);
+  const saved = !append && snapshots2 && verifiedSnapshot(fd, stat, snapshots2.get(diskKey));
+  let seed = {};
+  if (append) seed = prev.state;
+  else if (saved) seed = { usage: saved.usage, finished: saved.finished, total: saved.total, context: saved.context };
+  else if (head.revertedAt) seed = retainedState(historyBase(fd, stat.size), home, id, directory);
+  const { state, boundary, limited } = recent(fd, stat.size, append ? prev.boundary : saved?.boundary || 0, seed);
+  const checkpoint = state.checkpoint;
+  delete state.checkpoint;
+  if (checkpoint && snapshots2) snapshots2.save(diskKey, checkpoint, stat);
   const measurement2 = state.live || state.finished;
-  const sample = state.usage || measurement2 ? { ...state.usage, ...measurement2 } : void 0;
-  const last = buf.lastIndexOf(10);
-  const boundary = last >= 0 ? start + last + 1 : append ? prev.boundary : 0;
-  cache.delete(key);
-  cache.set(key, {
+  const sample = state.usage || measurement2 || state.context ? {
+    ...state.usage,
+    ...measurement2,
+    ...state.context && { context: state.context }
+  } : void 0;
+  const receipt = {
+    sample,
+    limited: limited || !!(!checkpoint && (state.limited || append && prev.receipt.limited)),
+    restored: !!((saved || append && prev.receipt.restored) && !checkpoint && state.usage === seed.usage && !state.live)
+  };
+  delete state.limited;
+  cache.delete(key2);
+  cache.set(key2, {
     dev: stat.dev,
     ino: stat.ino,
     birth: stat.birthtimeMs,
@@ -351,15 +488,16 @@ function readCurrent(fd, stat, path, id, directory, home, head) {
     mtime: stat.mtimeMs,
     boundary,
     state,
-    sample
+    receipt,
+    snapshots: snapshots2
   });
   if (cache.size > 16) cache.delete(cache.keys().next().value);
-  return { sample };
+  return receipt;
 }
-function readReceipt(head, id, directory, home) {
+function readReceipt(head, id, directory, home, snapshots2) {
   if (!directory) return {};
   for (const path of head.files) {
-    const result = withRollout(path, home, (fd, stat) => readCurrent(fd, stat, path, id.toLowerCase(), directory, home, head));
+    const result = withRollout(path, home, (fd, stat) => readCurrent(fd, stat, path, id.toLowerCase(), directory, home, head, snapshots2));
     if (result) return { ...result, revertedAt: head.revertedAt };
   }
   return { unavailable: head.unavailable, revertedAt: head.revertedAt };
@@ -380,11 +518,11 @@ function sourceFor(id, explicitHome) {
   }
   return primary;
 }
-function codexReceipt(id, directory, explicitHome) {
+function codexReceipt(id, directory, explicitHome, snapshots2) {
   const { home, head } = sourceFor(id, explicitHome);
-  return readReceipt(head, id, directory, home);
+  return readReceipt(head, id, directory, home, snapshots2);
 }
-function watchLocalCodexUsage(id, directory, onChange, explicitHome) {
+function watchLocalCodexUsage(id, directory, onChange, explicitHome, snapshots2) {
   let stop2;
   function bind(source) {
     const { home } = source;
@@ -402,11 +540,13 @@ function watchLocalCodexUsage(id, directory, onChange, explicitHome) {
         stop2();
         bind(source);
       }
-      onChange(readReceipt(source.head, id, directory, source.home));
+      onChange(readReceipt(source.head, id, directory, source.home, snapshots2));
     });
   }
   bind(sourceFor(id, explicitHome));
-  return () => stop2();
+  const dispose = () => stop2();
+  dispose.status = () => stop2.status();
+  return dispose;
 }
 
 // plugins/opencode-metrics/src/exports.mjs
@@ -415,7 +555,7 @@ import { isDeepStrictEqual } from "node:util";
 import { basename as basename2, isAbsolute as isAbsolute5 } from "node:path";
 
 // lib/metrics-core/export-store.mjs
-import { createHash, randomUUID } from "node:crypto";
+import { createHash as createHash2, randomUUID } from "node:crypto";
 import { lstatSync as lstatSync4, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { isAbsolute as isAbsolute3, join as join4, posix, win32 as win322 } from "node:path";
 var codexThreadId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -425,12 +565,12 @@ function snapshotDirectory(store, harness, cwd, id) {
   if (!isAbsolute3(store)) throw Error("Use an absolute path to a private metrics directory.");
   if (harness === "codex") {
     if (typeof id !== "string" || !codexThreadId.test(id)) return;
-    return join4(store, createHash("sha256").update(JSON.stringify(["codex", id.toLowerCase()])).digest("hex"));
+    return join4(store, createHash2("sha256").update(JSON.stringify(["codex", id.toLowerCase()])).digest("hex"));
   }
   if (harness !== "antigravity" || !sessionId(id) || typeof cwd !== "string" || !posix.isAbsolute(cwd) && !win322.isAbsolute(cwd)) return;
   const canonical2 = directoryKey(cwd);
-  const key = createHash("sha256").update(JSON.stringify(["antigravity", canonical2, id])).digest("hex");
-  return join4(store, key);
+  const key2 = createHash2("sha256").update(JSON.stringify(["antigravity", canonical2, id])).digest("hex");
+  return join4(store, key2);
 }
 function privateDirectory(path) {
   const st = lstatSync4(path);
@@ -497,7 +637,7 @@ function writeExport(store, dir, order, value) {
 }
 
 // lib/metrics-core/agy-local-usage.mjs
-import { createHash as createHash2 } from "node:crypto";
+import { createHash as createHash3 } from "node:crypto";
 import { closeSync as closeSync3, constants as constants3, fstatSync as fstatSync2, lstatSync as lstatSync5, openSync as openSync3, readSync as readSync3 } from "node:fs";
 import { homedir as homedir2 } from "node:os";
 import { isAbsolute as isAbsolute4, join as join5, relative as relative3 } from "node:path";
@@ -518,7 +658,7 @@ function transcripts(id, home, chat, profile) {
   const crossVolume = isAbsolute4(relative3(gemini, profile));
   const slots = crossVolume ? join5(gemini, "sessions") : join5(profile, "agy-sessions");
   const slotRoot = crossVolume ? home : profile;
-  const slot = typeof chat === "string" && uuid.test(chat) ? join5(slots, createHash2("sha256").update(chat).digest("hex").slice(0, 32), tail) : void 0;
+  const slot = typeof chat === "string" && uuid.test(chat) ? join5(slots, createHash3("sha256").update(chat).digest("hex").slice(0, 32), tail) : void 0;
   try {
     if (lstatSync5(slots, { throwIfNoEntry: false })) return { slot, slotRoot };
     return { legacy, slot, slotRoot };
@@ -526,7 +666,7 @@ function transcripts(id, home, chat, profile) {
     return {};
   }
 }
-var valid = (n) => Number.isSafeInteger(n) && n >= 0;
+var valid2 = (n) => Number.isSafeInteger(n) && n >= 0;
 function accounting(prefix) {
   const stop2 = /,\s*"(?:content|tool_calls|tool_results|thinking|attachments)"\s*:/.exec(prefix);
   let row;
@@ -540,15 +680,15 @@ function accounting(prefix) {
   const at = Date.parse(row.created_at);
   if (!Number.isFinite(at) || at <= 0) return;
   const gemini = typeof row.model === "string" && /^gemini-[\w.-]+$/i.test(row.model);
-  const cached = gemini && valid(row.cache_read_tokens) ? row.cache_read_tokens : null;
-  const input = cached !== null && valid(row.input_tokens) && valid(row.input_tokens + cached) ? row.input_tokens + cached : null;
+  const cached = gemini && valid2(row.cache_read_tokens) ? row.cache_read_tokens : null;
+  const input = cached !== null && valid2(row.input_tokens) && valid2(row.input_tokens + cached) ? row.input_tokens + cached : null;
   return {
     at,
     hit: input > 0 ? cached / input : null,
     step: row.step_index,
     input,
     cached,
-    output: gemini && valid(row.output_tokens) ? row.output_tokens : null
+    output: gemini && valid2(row.output_tokens) ? row.output_tokens : null
   };
 }
 function lastReply(bytes2, start) {
@@ -579,7 +719,7 @@ async function readAgyPanelUsage(id, signal, chat, home = homedir2(), profile = 
         partial = true;
         return;
       }
-      if (valid(row.step)) {
+      if (valid2(row.step)) {
         if (row.step <= step) {
           partial = true;
           return;
@@ -588,7 +728,7 @@ async function readAgyPanelUsage(id, signal, chat, home = homedir2(), profile = 
       }
       latest = row;
       for (const k of Object.keys(total)) {
-        total[k] = valid(total[k]) && valid(row[k]) && valid(total[k] + row[k]) ? total[k] + row[k] : null;
+        total[k] = valid2(total[k]) && valid2(row[k]) && valid2(total[k] + row[k]) ? total[k] + row[k] : null;
       }
     };
     signal.throwIfAborted();
@@ -596,8 +736,8 @@ async function readAgyPanelUsage(id, signal, chat, home = homedir2(), profile = 
     fd = openSync3(path, constants3.O_RDONLY | (constants3.O_NOFOLLOW || 0) | (constants3.O_NONBLOCK || 0));
     const stat = fstatSync2(fd);
     if (!stat.isFile() || stat.nlink !== 1 || !stat.size) return;
-    const key = (s) => JSON.stringify([path, s.dev, s.ino, s.size, s.ctimeMs, s.mtimeMs, s.nlink]);
-    const version = key(stat);
+    const key2 = (s) => JSON.stringify([path, s.dev, s.ino, s.size, s.ctimeMs, s.mtimeMs, s.nlink]);
+    const version = key2(stat);
     if (lastPanel?.version === version) return lastPanel.sample;
     const start = Math.max(0, stat.size - 64 * tailLimit2);
     const buf = Buffer.allocUnsafe(Math.min(stat.size, 256 * 1024));
@@ -621,13 +761,13 @@ async function readAgyPanelUsage(id, signal, chat, home = homedir2(), profile = 
       pos += n;
       if (pos < stat.size) await new Promise((resolve) => setImmediate(resolve));
     }
-    if (!latest || key(fstatSync2(fd)) !== version) return;
+    if (!latest || key2(fstatSync2(fd)) !== version) return;
     const { at, hit, input, cached, output } = latest;
     const sample = {
       at,
       hit,
       tokens: { current: { input, cached, output }, total, partial, source: "gemini" },
-      sessionHit: !partial && total.input > 0 && valid(total.cached) ? total.cached / total.input : null
+      sessionHit: !partial && total.input > 0 && valid2(total.cached) ? total.cached / total.input : null
     };
     lastPanel = { version, sample };
     return sample;
@@ -687,15 +827,15 @@ function restoredSpeed(saved) {
 function readAgySnapshot(store, cwd, id) {
   const saved = readExport(store, snapshotDirectory(store, "antigravity", cwd, id));
   if (saved?.schema !== 1 || !Number.isSafeInteger(saved.observedAt)) return null;
-  const counts = saved.counts;
-  if (!counts || !["input", "output", "cacheRead", "cacheWrite"].every((k) => counts[k] === null || count(counts[k]) !== null)) return null;
+  const counts2 = saved.counts;
+  if (!counts2 || !["input", "output", "cacheRead", "cacheWrite"].every((k) => counts2[k] === null || count(counts2[k]) !== null)) return null;
   return {
     schema: 1,
     model: safeModel(saved.model),
-    counts: { input: counts.input, output: counts.output, cacheRead: counts.cacheRead, cacheWrite: counts.cacheWrite },
+    counts: { input: counts2.input, output: counts2.output, cacheRead: counts2.cacheRead, cacheWrite: counts2.cacheWrite },
     total: totals(saved.total?.input, saved.total?.output),
     contextUsedPercent: percentage(saved.contextUsedPercent),
-    lastRequestHit: certainHit(counts),
+    lastRequestHit: certainHit(counts2),
     sessionHit: null,
     ...restoredSpeed(saved),
     observedAt: saved.observedAt
@@ -726,41 +866,42 @@ function count2(value) {
   return Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 function telemetryRecord(log, allowed) {
-  const fields = /* @__PURE__ */ new Map();
+  const fields2 = /* @__PURE__ */ new Map();
   for (const item of list(log?.attributes)) {
     if (!keys.has(item?.key)) continue;
-    if (fields.has(item.key)) return;
-    fields.set(item.key, item.key === "error.message" ? true : item.value?.stringValue ?? item.value?.intValue);
+    if (fields2.has(item.key)) return;
+    fields2.set(item.key, item.key === "error.message" ? true : item.value?.stringValue ?? item.value?.intValue);
   }
-  const identity = fields.get("conversation.id");
+  const identity = fields2.get("conversation.id");
   const threadId = typeof identity === "string" && identity.length === 36 ? identity.toLowerCase() : null;
-  if (!["codex.sse_event", "codex.websocket_request", "codex.turn_ttft"].includes(fields.get("event.name"))) return;
+  if (!["codex.sse_event", "codex.websocket_request", "codex.turn_ttft"].includes(fields2.get("event.name"))) return;
   if (!threadId || !codexThreadId.test(threadId)) return;
   if (allowed && !allowed.has(threadId)) return;
   const timestamp = [log.timeUnixNano, log.observedTimeUnixNano].find((value) => typeof value === "string" && /^[1-9]\d{0,19}$/.test(value));
-  if (timestamp) return { threadId, fields, timestamp };
+  if (timestamp) return { threadId, fields: fields2, timestamp };
 }
-function completion({ fields, threadId, timestamp }) {
-  if (fields.get("event.name") !== "codex.sse_event" || fields.get("event.kind") !== "response.completed") return;
-  const totalInput = count2(fields.get("input_token_count"));
-  const cacheRead = count2(fields.get("cached_token_count"));
+function completion({ fields: fields2, threadId, timestamp }) {
+  if (fields2.get("event.name") !== "codex.sse_event" || fields2.get("event.kind") !== "response.completed") return;
+  const totalInput = count2(fields2.get("input_token_count"));
+  const cacheRead = count2(fields2.get("cached_token_count"));
   if (totalInput === null || cacheRead === null || cacheRead > totalInput) return;
-  const totalOutput = count2(fields.get("output_token_count"));
-  const reasoning = count2(fields.get("reasoning_token_count"));
+  const totalOutput = count2(fields2.get("output_token_count"));
+  const reasoning = count2(fields2.get("reasoning_token_count"));
   if (totalOutput !== null && reasoning !== null && reasoning > totalOutput) return;
   return {
     threadId,
     observedAtUnixNano: timestamp,
     totalInput,
     cacheRead,
-    cacheWrite: count2(fields.get("cache_write_token_count")),
+    cacheWrite: count2(fields2.get("cache_write_token_count")),
     totalOutput,
     reasoning,
     lastRequestHit: totalInput ? cacheRead / totalInput : null,
-    tps: null
+    tps: null,
+    ...count2(fields2.get("ttft_ms")) !== null && { ttft: count2(fields2.get("ttft_ms")) }
   };
 }
-function observeResponse(clock, { fields, timestamp }, sample) {
+function observeResponse(clock, { fields: fields2, timestamp }, sample) {
   const at = BigInt(timestamp);
   if (at <= clock.last) {
     clock.start = clock.end = clock.socketSent = clock.firstOutput = null;
@@ -771,19 +912,19 @@ function observeResponse(clock, { fields, timestamp }, sample) {
     clock.start = clock.end = clock.socketSent = clock.firstOutput = null;
   }
   clock.last = at;
-  const name = fields.get("event.name");
+  const name = fields2.get("event.name");
   if (name === "codex.websocket_request") {
     clock.start = clock.end = clock.firstOutput = null;
     clock.open = 0;
-    clock.socketSent = !fields.has("error.message") && fields.get("success") === "true" ? at : null;
+    clock.socketSent = !fields2.has("error.message") && fields2.get("success") === "true" ? at : null;
     return;
   }
   if (name === "codex.turn_ttft") {
     if (clock.socketSent != null) clock.firstOutput = at;
     return;
   }
-  const kind = fields.get("event.kind");
-  if (fields.has("error.message") || kind === "response.failed" || kind === "response.incomplete") {
+  const kind = fields2.get("event.kind");
+  if (fields2.has("error.message") || kind === "response.failed" || kind === "response.incomplete") {
     clock.start = clock.end = clock.socketSent = clock.firstOutput = null;
     if (kind === "response.failed" || kind === "response.incomplete") clock.open = Math.max(0, clock.open - 1);
     return;
@@ -791,7 +932,7 @@ function observeResponse(clock, { fields, timestamp }, sample) {
   if (kind === "response.completed" && clock.socketSent != null) {
     const sent = clock.socketSent, first = clock.firstOutput;
     clock.socketSent = clock.firstOutput = null;
-    const ttft = count2(fields.get("ttft_ms"));
+    const ttft = count2(fields2.get("ttft_ms"));
     if (sample && first != null && ttft !== null && Math.abs(Number(first - sent) / 1e6 - ttft) <= 250)
       return { seconds: Number(at - first) / 1e9, basis: "first-output-window" };
     return;
@@ -801,7 +942,7 @@ function observeResponse(clock, { fields, timestamp }, sample) {
     clock.start = clock.open === 0 ? at : null;
     clock.end = null;
     clock.open++;
-  } else if (kind === "response.completed" && count2(fields.get("duration_ms")) !== null && !fields.has("input_token_count")) {
+  } else if (kind === "response.completed" && count2(fields2.get("duration_ms")) !== null && !fields2.has("input_token_count")) {
     clock.end = clock.open === 1 ? at : null;
     clock.open = Math.max(0, clock.open - 1);
   } else if (kind === "response.completed") {
@@ -868,6 +1009,7 @@ function readCodexSnapshot(store, id) {
     observedAt,
     lastRequestHit: saved.totalInput ? saved.cacheRead / saved.totalInput : null,
     current: { input: saved.totalInput, cached: saved.cacheRead, output: count2(saved.totalOutput) },
+    ...count2(saved.ttft) !== null && { ttft: count2(saved.ttft) },
     tpsBasis: speed2 && saved.tpsBasis === "first-output-window" ? "first-output-window" : "response-window",
     tps: speed2 ? saved.tps : null,
     tpsObservedAt: speed2 ? saved.tpsObservedAt : null
@@ -885,6 +1027,7 @@ function captureCodexSnapshot(store, sample) {
     totalInput: sample.totalInput,
     cacheRead: sample.cacheRead,
     totalOutput: count2(sample.totalOutput),
+    ...count2(sample.ttft) !== null && { ttft: count2(sample.ttft) },
     tps: sample.tps ?? previous?.tps ?? null,
     tpsBasis: sample.tpsBasis ?? previous?.tpsBasis,
     tpsObservedAt: sample.tps != null ? sample.tpsObservedAt ?? at : previous?.tpsObservedAt ?? null
@@ -951,16 +1094,21 @@ function createCodexMetricsReceiver(threadIds, onSample, options) {
 var exportedHarness = (harness) => harness === "codex" || harness === "antigravity";
 var metricsHarness = (harness) => harness === "opencode" || harness === "opencode2" || exportedHarness(harness);
 var harnessName = (harness) => ({ codex: "Codex", antigravity: "AGY", opencode: "OpenCode", opencode2: "OpenCode 2" })[harness];
-function exportedReading(scope, id) {
+function exportedReading(scope, id, snapshots2) {
   const store = scope.metricsDirectory;
   const label = harnessName(scope.harness);
   const codex = scope.harness === "codex";
   const empty = { external: label, at: 0, summary: { hit: null, speed: null }, canFilter: false };
   if (codex) empty.readAt = Date.now();
-  const { sample: local, revertedAt, unavailable } = codex ? codexReceipt(id, scope.directory) : {};
+  const { sample: local, revertedAt, unavailable, limited, restored } = codex ? codexReceipt(id, scope.directory, void 0, snapshots2) : {};
+  if (codex) {
+    empty.sourceLabel = "Codex \u672C\u5730\u8BB0\u5F55";
+    if (limited) empty.limited = true;
+    if (restored) empty.restored = true;
+  }
   if (unavailable) return { ...empty, note: "\u6682\u65F6\u65E0\u6CD5\u6838\u5B9E\u8FD9\u6761 Codex \u5BF9\u8BDD\u7684\u5F53\u524D\u8BB0\u5F55\u3002" };
   if (revertedAt && !local && !store) return { ...empty, note: "\u56DE\u9000\u540E\u6682\u65E0\u53EF\u7528\u8BFB\u6570\uFF0C\u7B49\u5F85\u4E0B\u4E00\u6B21\u8BF7\u6C42\u3002" };
-  if (!local && (!store || !isAbsolute5(store))) return { ...empty, note: scope.harness === "codex" ? "\u5C1A\u672A\u627E\u5230\u672C\u5BF9\u8BDD\u7684 Codex \u7528\u91CF\u8BB0\u5F55\uFF0C\u53EF\u5728\u8BF7\u6C42\u5B8C\u6210\u540E\u5237\u65B0\u3002" : "\u8BF7\u5728\u63D2\u4EF6\u8BBE\u7F6E\u4E2D\u6307\u5B9A\u91C7\u96C6\u5668\u7684\u79C1\u6709\u6307\u6807\u76EE\u5F55\u3002" };
+  if (!local && (!store || !isAbsolute5(store))) return { ...empty, note: limited ? "\u5DF2\u67E5\u5230\u672C\u6B21\u8BFB\u53D6\u4E0A\u9650\uFF0C\u5C1A\u65E0\u53EF\u6838\u5B9E\u7684\u7528\u91CF\u3002" : codex ? "\u5C1A\u672A\u627E\u5230\u672C\u5BF9\u8BDD\u7684 Codex \u7528\u91CF\u8BB0\u5F55\uFF0C\u53EF\u5728\u8BF7\u6C42\u5B8C\u6210\u540E\u5237\u65B0\u3002" : "\u8BF7\u5728\u63D2\u4EF6\u8BBE\u7F6E\u4E2D\u6307\u5B9A\u91C7\u96C6\u5668\u7684\u79C1\u6709\u6307\u6807\u76EE\u5F55\u3002" };
   let row;
   try {
     if (store && isAbsolute5(store)) row = codex ? readCodexSnapshot(store, id) : readAgySnapshot(store, scope.directory, id);
@@ -971,6 +1119,7 @@ function exportedReading(scope, id) {
     if (row.observedAt <= revertedAt) row = void 0;
     else if (row.tpsObservedAt <= revertedAt) row = { ...row, tps: null, tpsObservedAt: null };
   }
+  const remote = row;
   if (local?.observedAt && (!row || local.observedAt >= row.observedAt)) {
     row = { ...row, observedAt: local.observedAt, lastRequestHit: local.lastRequestHit, current: local.current };
   }
@@ -987,9 +1136,23 @@ function exportedReading(scope, id) {
     total: row.total,
     source: "statusLine"
   };
+  const timing = {};
+  if (codex) {
+    if (remote && (!local || remote.observedAt > local.observedAt || remote.tps && remote.tpsObservedAt === row.tpsObservedAt))
+      empty.sourceLabel = local ? "Codex \u672C\u5730\u8BB0\u5F55\u4E0E\u9065\u6D4B" : "Codex \u9065\u6D4B";
+    if (local?.context && local.context.at >= (row.observedAt || 0)) empty.context = local.context;
+    if (local?.tpsBasis === "turn-average") {
+      timing.turn = local.tps;
+      timing.turnAt = local.tpsObservedAt;
+      timing.ttft = local.ttft;
+    }
+    if (row.tpsBasis === "first-output-window") timing.generation = row.tps;
+    if (remote?.ttft != null && remote.observedAt >= (local?.tpsObservedAt || 0)) timing.ttft = remote.ttft;
+  }
   return {
     ...empty,
     tokens,
+    timing,
     sessionHit: local?.sessionHit,
     at: Math.max(row.observedAt || 0, row.tpsObservedAt || 0),
     speedAt: row.tpsObservedAt,
@@ -1002,21 +1165,23 @@ function exportedReading(scope, id) {
     summary: { hit: row.lastRequestHit, speed: row.tps == null ? null : { tps: row.tps, approximate: true } }
   };
 }
-function watchExport(scope, id, onChange) {
+function watchExport(scope, id, onChange, snapshots2) {
   const stopReceipt = watchReceipt(scope, id, onChange);
-  let receipt = scope.harness === "codex" && codexReceipt(id, scope.directory);
+  let receipt = scope.harness === "codex" && codexReceipt(id, scope.directory, void 0, snapshots2);
   const stopLocal = scope.harness === "codex" && watchLocalCodexUsage(id, scope.directory, (next) => {
     if (!isDeepStrictEqual(next, receipt)) {
       receipt = next;
       onChange();
     }
-  });
+  }, void 0, snapshots2);
   const stopAgy = scope.nativeAgy && watchLocalAgyUsage(id, onChange, void 0, scope.agyChat);
-  return () => {
+  const stop2 = () => {
     stopReceipt();
     if (stopLocal) stopLocal();
     if (stopAgy) stopAgy();
   };
+  stop2.status = () => stopLocal ? stopLocal.status() : stopAgy ? "events" : "export";
+  return stop2;
 }
 function watchReceipt(scope, id, onChange) {
   const store = scope.metricsDirectory;
@@ -1088,11 +1253,11 @@ function manageCodexReceiver(orca) {
       const settings = stopped ? {} : await orca.settings.get();
       if (at !== revision) return;
       const port = settings.codexPort, store = settings.metricsDirectory;
-      const key = port ? JSON.stringify([port, store]) : null;
-      if (current === key && !issue) return;
+      const key2 = port ? JSON.stringify([port, store]) : null;
+      if (current === key2 && !issue) return;
       if (receiver) await receiver.close();
       receiver = void 0;
-      current = key;
+      current = key2;
       issue = void 0;
       if (!port || stopped) return;
       if (!Number.isInteger(port) || port < 1024 || port > 65535 || !store || !isAbsolute5(store)) {
@@ -1117,25 +1282,50 @@ function manageCodexReceiver(orca) {
 }
 
 // plugins/opencode-metrics/src/native-agy.mjs
-import { createHash as createHash3 } from "node:crypto";
+import { createHash as createHash4 } from "node:crypto";
 
 // lib/open-plugin-panel.mjs
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { dirname as dirname2, join as join6 } from "node:path";
-import { existsSync } from "node:fs";
-async function runDesktopCli(args, signal) {
-  const win = process.platform === "win32";
+import { isAbsolute as isAbsolute6, posix as posix2, win32 as win323 } from "node:path";
+import { lstatSync as lstatSync6 } from "node:fs";
+function desktopCliCandidates({ platform, resourcesPath, execPath }) {
+  const win = platform === "win32";
+  const path = win ? win323 : posix2;
   const cli = win ? "orca.exe" : "orca";
-  const candidates = [
-    process.resourcesPath && join6(process.resourcesPath, "bin", cli),
-    win ? join6(dirname2(process.execPath), "resources", "bin", cli) : join6(dirname2(process.execPath), "..", "Resources", "bin", cli)
-  ];
-  const command = candidates.find((path) => path && existsSync(path));
-  if (!command || !process.env.ORCA_USER_DATA_PATH) return void 0;
+  const roots = /* @__PURE__ */ new Set();
+  if (resourcesPath && path.isAbsolute(resourcesPath)) roots.add(resourcesPath);
+  if (execPath && path.isAbsolute(execPath)) {
+    const exe = path.normalize(execPath);
+    const dir = path.dirname(exe);
+    const runtime = path.join("runtime", "bun-aot", win ? "orca-runtime.exe" : "orca-runtime");
+    if (exe.endsWith(path.sep + runtime)) {
+      const root = path.dirname(path.dirname(dir));
+      if (path.basename(root).toLowerCase() === "resources") roots.add(root);
+    } else if (platform === "darwin") {
+      if (exe.endsWith("/Contents/Frameworks/Orca Helper.app/Contents/MacOS/Orca Helper"))
+        roots.add(path.join(dir, "../../../..", "Resources"));
+      else if (exe.endsWith("/Contents/MacOS/Orca")) roots.add(path.join(dir, "../Resources"));
+    } else if (/^orca(?:\.exe)?$/i.test(path.basename(exe))) {
+      roots.add(path.join(dir, "resources"));
+    }
+  }
+  return [...roots].map((root) => path.join(root, "bin", cli));
+}
+async function runDesktopCli(args, signal) {
+  if (!isAbsolute6(process.env.ORCA_USER_DATA_PATH || "")) return void 0;
+  const command = desktopCliCandidates(process).find((path) => {
+    try {
+      return lstatSync6(path).isFile();
+    } catch {
+      return false;
+    }
+  });
+  if (!command) return void 0;
   const env = { ...process.env };
   delete env.ELECTRON_RUN_AS_NODE;
   delete env.NODE_OPTIONS;
+  delete env.ORCA_CLI_COMMAND;
   const { stdout } = await promisify(execFile)(
     command,
     [...args, "--environment", "local"],
@@ -1166,7 +1356,7 @@ function generatedLength(parts, toolLengths) {
 
 // plugins/opencode-metrics/src/native-agy.mjs
 var uuid2 = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
-var storageKey = (scope, id) => "metrics.agy.turn." + createHash3("sha256").update(sessionKey({ ...scope, harness: "antigravity", runtime: "" }, id)).digest("hex");
+var storageKey = (scope, id) => "metrics.agy.turn." + createHash4("sha256").update(sessionKey({ ...scope, harness: "antigravity", runtime: "" }, id)).digest("hex");
 async function query(args, signal) {
   const output = await runDesktopCli(["agent", ...args, "--json"], signal);
   if (!output) return;
@@ -1175,7 +1365,7 @@ async function query(args, signal) {
 }
 function createNativeAgy({ storage, host }, publish, cli = query) {
   const turns = /* @__PURE__ */ new Map(), restored = /* @__PURE__ */ new Map(), panes = /* @__PURE__ */ new Map();
-  const aliasKey = (workspace, pane) => "metrics.agy.pane." + createHash3("sha256").update(JSON.stringify([workspace, pane])).digest("hex");
+  const aliasKey = (workspace, pane) => "metrics.agy.pane." + createHash4("sha256").update(JSON.stringify([workspace, pane])).digest("hex");
   const stop2 = new AbortController();
   let scope;
   const candidate = (id) => listedNativeAgy(scope, id);
@@ -1190,23 +1380,23 @@ function createNativeAgy({ storage, host }, publish, cli = query) {
     const signal = stop2.signal;
     const listed = await cli(["list", "--worktree", "id:" + t.rawWorkspace, "--state", "done"], signal);
     const rows = listed?.agents?.filter((row) => row.worktreeId === t.rawWorkspace && (!row.hostId || row.hostId === "local") && row.kind === "chat" && row.agent === "antigravity" && row.paneKey === t.pane && uuid2.test(row.orcaSessionId));
-    if (rows?.length !== 1 || !valid2()) return;
+    if (rows?.length !== 1 || !valid3()) return;
     const id = rows[0].orcaSessionId;
     const page = await cli(["read", "orca_session_id:" + id, "--limit", "1"], signal);
     const entry = page?.entries?.[0];
-    if (!valid2() || page?.orcaSessionId !== id || page.kind !== "chat" || page.agent !== "antigravity" || page.source !== "chat" || page.state !== "done" || page.entries?.length !== 1 || entry?.kind !== "message" || entry.role !== "assistant" || entry.shortened || typeof entry.text !== "string") return;
+    if (!valid3() || page?.orcaSessionId !== id || page.kind !== "chat" || page.agent !== "antigravity" || page.source !== "chat" || page.state !== "done" || page.entries?.length !== 1 || entry?.kind !== "message" || entry.role !== "assistant" || entry.shortened || typeof entry.text !== "string") return;
     const roster = await host.call("agents.list", { workspaceId: source.workspaceId }, { signal });
     const matches = roster.agents.filter((a) => a.agent === "antigravity" && a.sessionId === t.id);
-    if (matches.length !== 1 || matches[0].terminalId || matches[0].state !== "done" || matches[0].stateStartedAt !== t.end || !valid2()) return;
+    if (matches.length !== 1 || matches[0].terminalId || matches[0].state !== "done" || matches[0].stateStartedAt !== t.end || !valid3()) return;
     const tps = streamingSpeed(entry.text.length, t.start, void 0, t.end);
     if (!Number.isFinite(tps)) return;
     const value = { at: t.end, tps };
     if (t.value?.at !== value.at || t.value.tps !== tps) {
       await storage.set(storageKey(source, t.id), JSON.stringify(value));
-      if (valid2()) await storage.set(aliasKey(t.rawWorkspace, t.pane), JSON.stringify({ id: t.id, at: t.end }));
+      if (valid3()) await storage.set(aliasKey(t.rawWorkspace, t.pane), JSON.stringify({ id: t.id, at: t.end }));
     }
-    if (valid2()) return value;
-    function valid2() {
+    if (valid3()) return value;
+    function valid3() {
       return !signal.aborted && turns.get(t.pane) === t && currentTurn(source, t.id) === t && scope?.workspaceId === source.workspaceId && candidate(t.id);
     }
   }
@@ -1332,7 +1522,7 @@ function createNativeAgy({ storage, host }, publish, cli = query) {
 // lib/opencode.mjs
 import { execFile as execFile2 } from "node:child_process";
 import { access } from "node:fs/promises";
-import { isAbsolute as isAbsolute6, win32 as win323 } from "node:path";
+import { isAbsolute as isAbsolute7, win32 as win324 } from "node:path";
 var BridgeError = class extends Error {
   constructor(code, message) {
     super(message);
@@ -1341,14 +1531,14 @@ var BridgeError = class extends Error {
 };
 function sameDirectory(a, b) {
   if (typeof a !== "string" || typeof b !== "string") return false;
-  const windows = win323.isAbsolute(a) && /^[a-z]:[\\/]/i.test(a);
-  const normalize = (value) => windows ? win323.normalize(value).replace(/[\\/]+$/, "").toLowerCase() : value.replace(/\/+$/, "") || "/";
+  const windows = win324.isAbsolute(a) && /^[a-z]:[\\/]/i.test(a);
+  const normalize = (value) => windows ? win324.normalize(value).replace(/[\\/]+$/, "").toLowerCase() : value.replace(/\/+$/, "") || "/";
   return normalize(a) === normalize(b);
 }
 var openCode = (agent) => agent === "opencode" || agent === "opencode2";
 function scopeFrom(context, workspaces, agents, supports = openCode) {
   const workspace = workspaces.find((row) => row.id === context?.workspaceId);
-  if (!workspace || !isAbsolute6(workspace.path) && !win323.isAbsolute(workspace.path))
+  if (!workspace || !isAbsolute7(workspace.path) && !win324.isAbsolute(workspace.path))
     return { eligible: false, reason: "\u8BF7\u5148\u9009\u62E9\u672C\u673A\u5DE5\u4F5C\u533A\u3002", candidates: [] };
   if (workspace.hostId && workspace.hostId !== "local")
     return { eligible: false, reason: "\u6B64\u7248\u672C\u4EC5\u8BFB\u53D6\u672C\u673A\u5DE5\u4F5C\u533A\u3002", candidates: [] };
@@ -1394,7 +1584,7 @@ function selectAgent(scope, selected, prompt = "\u8BF7\u9009\u62E9\u8981\u8BFB\u
 }
 async function executable(setting = "", platform = process.platform) {
   if (setting) {
-    if (!isAbsolute6(setting) && !win323.isAbsolute(setting))
+    if (!isAbsolute7(setting) && !win324.isAbsolute(setting))
       throw new BridgeError("executable", "\u8BF7\u586B\u5199 OpenCode \u53EF\u6267\u884C\u6587\u4EF6\u7684\u5B8C\u6574\u8DEF\u5F84\u3002");
     if (/\.(cmd|bat)$/i.test(setting))
       throw new BridgeError("executable", "\u8BF7\u9009\u62E9 opencode.exe\uFF0C\u907F\u514D\u4F7F\u7528\u6279\u5904\u7406\u542F\u52A8\u5668\u3002");
@@ -1414,7 +1604,7 @@ function apiArguments(method, route, params = {}, input) {
   const allowed = method === "get" && input === void 0 && (route === "/api/session" || /^\/api\/session\/[\w-]{1,180}(?:\/message)?$/.test(route));
   if (!allowed) throw new BridgeError("route", "\u6B64\u63A5\u53E3\u4E0D\u5728\u63D2\u4EF6\u7684\u8BFB\u53D6\u8303\u56F4\u5185\u3002");
   const query2 = new URLSearchParams();
-  for (const [key, value] of Object.entries(params)) if (value != null) query2.set(key, String(value));
+  for (const [key2, value] of Object.entries(params)) if (value != null) query2.set(key2, String(value));
   const args = ["api", method, route + (query2.size ? "?" + query2 : "")];
   return args;
 }
@@ -1457,18 +1647,62 @@ function failure(error) {
   return { error: error instanceof BridgeError ? error.message : "\u8BFB\u53D6\u672A\u5B8C\u6210\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002" };
 }
 
+// lib/metrics-core/reading.mjs
+var origins = { auto: "\u5BBF\u4E3B\u9009\u4E2D", inferred: "\u6839\u636E\u5DE5\u4F5C\u533A\u63A8\u5B9A", recent: "\u6700\u8FD1\u6709\u6D3B\u52A8\u7684\u4F1A\u8BDD", manual: "\u624B\u52A8\u56FA\u5B9A" };
+var rateText = (hit) => Number.isFinite(hit) ? Number((hit * 100).toFixed(1)) + "%" : "\u2014";
+var clockText = (at) => Number.isFinite(at) && at > 0 ? new Date(at).toLocaleString() : "\u2014";
+function measurementKey(data) {
+  const { summary, tokens } = data;
+  if (!data.at || !summary || data.note) return;
+  return JSON.stringify([
+    data.external ? data.at : summary.measuredAt,
+    summary.hit,
+    summary.lastHit,
+    data.sessionHit,
+    data.estimate,
+    summary.speed?.tps,
+    data.speedAt,
+    summary.totals,
+    summary.counted,
+    summary.missing,
+    tokens?.current?.input,
+    tokens?.current?.cached,
+    tokens?.current?.output,
+    data.context?.used,
+    data.context?.limit,
+    !!data.running,
+    data.complete
+  ]);
+}
+function measurementDetails(data) {
+  const { summary, external, tokens } = data;
+  const partial = !!(data.limited || data.complete === false || summary?.missing || tokens?.partial);
+  const coverage = data.note ? "\u672A\u53D6\u5F97\u8BFB\u6570" : data.limited ? "\u5DF2\u8FBE\u8BFB\u53D6\u4E0A\u9650\uFF0C\u53EF\u80FD\u9057\u6F0F\u8BB0\u5F55" : tokens?.lagging ? "\u7D2F\u8BA1\u503C\u5F85\u66F4\u65B0" : partial ? "\u90E8\u5206\u8BB0\u5F55" : external && !tokens?.total ? "\u53EA\u6709\u5355\u6B21\u6570\u636E" : "\u5DF2\u8BFB\u8303\u56F4\u5185\u5B8C\u6574";
+  const source = data.sourceLabel || (external === "AGY" ? data.hitLabel ? "AGY \u672C\u5730\u8BB0\u5F55" : "AGY \u72B6\u6001\u884C" : external || (data.persisted ? "OpenCode \u672C\u5730\u5FEB\u7167" : "OpenCode API"));
+  const at = !external && summary?.measuredAt > 0 ? summary.measuredAt : data.at;
+  return {
+    partial,
+    coverage,
+    source,
+    at,
+    recent: external ? summary?.hit : summary?.lastHit,
+    cumulative: external ? data.sessionHit : summary?.hit
+  };
+}
+
 // lib/metrics-core/status-bar.mjs
 var placeholder = "\u7F13\u5B58 \u2014 \xB7 TPS \u2014";
 var format = new Intl.NumberFormat(void 0, { maximumFractionDigits: 1 });
-var origins = { auto: "\u5F53\u524D\u4F1A\u8BDD", inferred: "\u6839\u636E\u5DE5\u4F5C\u533A\u63A8\u5B9A", recent: "\u6700\u8FD1\u6709\u6D3B\u52A8\u7684\u4F1A\u8BDD", manual: "\u624B\u52A8\u56FA\u5B9A" };
+var safeLabel = (label) => String(label).replace(/[\x00-\x1f\x7f]/g, " ").slice(0, 46);
 function createMetricsBar(host) {
   let target, title, origin, harness, lastAt, lastTicket;
   let desired, delivered, writes = Promise.resolve();
   let armed = false, last, feedbackText, feedbackTimer;
+  let fingerprint, stale = false;
   function display(text, detail, visible = true) {
     last = { text, detail, visible };
-    const hint = armed ? "\u518D\u70B9\u6253\u5F00\u76D1\u63A7" : "\u70B9\u51FB\u5237\u65B0\uFF0C\u518D\u70B9\u6253\u5F00\u76D1\u63A7";
-    const tooltip = visible ? [detail.slice(0, 224), hint].filter(Boolean).join(" \xB7 ") : detail;
+    const hint = armed ? "\u518D\u70B9\u6253\u5F00\u76D1\u63A7" : "\u70B9\u51FB\u5237\u65B0\uFF0C3 \u79D2\u5185\u518D\u70B9\u6253\u5F00\u76D1\u63A7";
+    const tooltip = visible ? [stale && "\u8BFB\u53D6\u5931\u8D25\uFF0C\u4FDD\u7559\u4E0A\u6B21\u8BFB\u6570", detail.slice(0, 208), hint].filter(Boolean).join(" \xB7 ") : detail;
     if (target && harness === "antigravity" && origin === origins.recent) text = "\u6700\u8FD1\u6D3B\u52A8 \xB7 " + text;
     if (visible && feedbackText) text = feedbackText + " \xB7 " + text;
     const patch = { id: "metrics", visible, icon: "gauge", text, tooltip: tooltip.slice(0, 256) };
@@ -1494,6 +1728,8 @@ function createMetricsBar(host) {
       resetFeedback();
     }
     target = void 0;
+    fingerprint = void 0;
+    stale = false;
     return display(placeholder, available ? "\u53EF\u5728\u76D1\u63A7\u4E2D\u9009\u62E9\u4F1A\u8BDD" : "", available);
   }
   function matches(scope, id) {
@@ -1513,11 +1749,13 @@ function createMetricsBar(host) {
     resetFeedback();
     origin = labelMode;
     target = sessionKey(scope, id);
+    fingerprint = void 0;
+    stale = false;
     harness = scope.harness;
     title = label || id;
     lastAt = -Infinity;
     lastTicket = 0;
-    return display(placeholder, origin + " \xB7 " + title);
+    return display(placeholder, origin + " \xB7 " + safeLabel(title));
   }
   function update(scope, id, data, ticket = 0) {
     const at = data.readAt ?? data.at;
@@ -1525,18 +1763,41 @@ function createMetricsBar(host) {
     if (ticket ? ticket < lastTicket : lastTicket && at === lastAt) return;
     lastAt = at;
     if (ticket) lastTicket = ticket;
+    fingerprint = measurementKey(data);
+    if (!data.persisted) stale = false;
+    if (data.warning && data.persisted) stale = true;
     if (!data.persisted && data.session?.title && data.session.title !== id) title = data.session.title;
     const speed2 = data.summary.speed;
     const rate = data.estimate ?? speed2?.tps;
     const hit = data.summary.hit;
     const approx = data.estimate != null || speed2?.includesWait || speed2?.approximate;
     const text = (data.external ? data.external + " \xB7 " : "") + "\u7F13\u5B58 " + (Number.isFinite(hit) ? Number((hit * 100).toFixed(1)) + (data.hitNote ? "%*" : "%") : "\u2014") + " \xB7 TPS " + (Number.isFinite(rate) ? (approx ? "\u2248 " : "") + (rate >= 1e15 ? rate.toExponential(1) : format.format(rate)) : "\u2014");
-    const detail = [data.hitNote, data.external && (data.note || data.speedLabel), data.speedAt && new Date(data.speedAt).toLocaleTimeString(), data.complete === false && "\u90E8\u5206\u5386\u53F2", data.estimate != null ? "\u751F\u6210\u4E2D\u4F30\u7B97" : speed2?.includesWait && "\u542B\u7B49\u5F85"].filter(Boolean);
-    return display(text, [origin, title, ...detail].join(" \xB7 "));
+    const { partial, recent: recent2, cumulative, at: measured } = measurementDetails(data);
+    const agent = data.external || "OpenCode";
+    const label = safeLabel(title);
+    const detail = data.note ? [data.note] : [
+      data.estimate != null ? "\u751F\u6210\u4E2D\u4F30\u7B97" : data.speedLabel || speed2?.includesWait && "\u542B\u7B49\u5F85",
+      Number.isFinite(recent2) && "\u6700\u8FD1 " + rateText(recent2),
+      Number.isFinite(cumulative) && (partial ? "\u5DF2\u8BFB " : "\u7D2F\u8BA1 ") + rateText(cumulative),
+      partial && "\u90E8\u5206\u5386\u53F2",
+      data.hitNote,
+      data.restored && "\u5DF2\u6838\u5B9E\u5FEB\u7167",
+      measured && "\u91C7\u6837\u4E8E " + clockText(measured),
+      data.speedAt && data.speedAt !== measured && "\u901F\u5EA6\u6D4B\u4E8E " + clockText(data.speedAt)
+    ];
+    return display(text, [origin, agent, label, ...detail].filter(Boolean).join(" \xB7 "));
+  }
+  function unavailable(scope, id, ticket) {
+    if (!matches(scope, id) || ticket && ticket < lastTicket || !last?.visible) return;
+    if (ticket) lastTicket = ticket;
+    stale = !!fingerprint;
+    return display(last.text, stale ? last.detail : [origin, safeLabel(title), "\u672C\u6B21\u8BFB\u53D6\u5931\u8D25\uFF0C\u53EF\u70B9\u51FB\u91CD\u8BD5"].join(" \xB7 "));
   }
   function pending(label) {
     resetFeedback();
     target = void 0;
+    fingerprint = void 0;
+    stale = armed = false;
     return display("\u7F13\u5B58 \u5F85\u9996\u8F6E \xB7 TPS \u2014", label);
   }
   function resetFeedback() {
@@ -1547,29 +1808,40 @@ function createMetricsBar(host) {
     resetFeedback();
     if (!last?.visible) return;
     feedbackText = message;
-    void display(last.text, last.detail, last.visible);
     if (ms) feedbackTimer = setTimeout(() => feedback(), ms);
+    return display(last.text, last.detail, last.visible);
   }
   function arm(value) {
     if (!value) resetFeedback();
     armed = value;
     if (last) void display(last.text, last.detail, last.visible);
   }
-  return { bind, clear, matches, update, pending, arm, feedback };
+  return {
+    bind,
+    clear,
+    matches,
+    update,
+    pending,
+    arm,
+    feedback,
+    unavailable,
+    fingerprint: () => fingerprint,
+    stale: () => stale
+  };
 }
 
 // lib/metrics-core/source.mjs
 function shareReads() {
   const pending = /* @__PURE__ */ new Map();
-  return (key, signal, read) => {
+  return (key2, signal, read) => {
     signal.throwIfAborted();
-    let entry = pending.get(key);
+    let entry = pending.get(key2);
     if (!entry || entry.control.signal.aborted) {
       const control = new AbortController();
       entry = { control, readers: 0 };
-      pending.set(key, entry);
+      pending.set(key2, entry);
       entry.task = Promise.resolve().then(() => read(control.signal)).finally(() => {
-        if (pending.get(key) === entry) pending.delete(key);
+        if (pending.get(key2) === entry) pending.delete(key2);
       });
     }
     entry.readers++;
@@ -1615,6 +1887,7 @@ function measurement(message) {
     },
     first: time.firstToken,
     streamed: time.streamed,
+    ...Number.isFinite(time.completed) && time.completed >= time.created && { completed: time.completed },
     ended: time.completed != null || !!message.error || message.status === "completed" || message.status === "failed",
     failed: !!message.error || message.status === "failed" || message.status === "cancelled",
     terminal: !!message.error || !!message.finish && !["tool-calls", "unknown"].includes(message.finish)
@@ -1643,6 +1916,22 @@ function generationRate(steps) {
     generated += step.usage.output + step.usage.reasoning;
   }
   if (elapsed > 0 && generated > 0) return { tps: generated * 1e3 / elapsed, includesWait };
+}
+function turnTiming(steps, speed2) {
+  if (!steps.length || !steps.every((s) => s.ended && !s.failed && s.usage)) return;
+  const start = steps[0].created;
+  const end = steps.at(-1).completed ?? steps.at(-1).streamed;
+  const elapsed = end - start;
+  const tokens = steps.reduce((n, s) => n + s.usage.output + s.usage.reasoning, 0);
+  const timing = {};
+  if (speed2 && !speed2.includesWait) timing.generation = speed2.tps;
+  if (Number.isFinite(elapsed) && elapsed >= 500 && tokens > 0 && steps.every((s) => s.created >= start && s.created <= end && (s.streamed == null || s.streamed <= end))) {
+    timing.turn = tokens * 1e3 / elapsed;
+    timing.turnAt = end;
+  }
+  const first = steps[0].first;
+  if (first != null && first >= start && first <= end) timing.ttft = first - start;
+  return timing;
 }
 function recentTurn(rows, running, complete, onTurn) {
   const legacy = !rows.some((row) => row.type === "idle");
@@ -1686,7 +1975,7 @@ function modelReferences(rows, complete) {
 function summarize(rows, { model = "", since = -Infinity, until = Infinity, running = false, complete = true } = {}) {
   const totals2 = { input: 0, read: 0, write: 0, output: 0, reasoning: 0 };
   const models = /* @__PURE__ */ new Set();
-  let latestModel, lastUsage;
+  let latestModel, lastUsage, measuredAt;
   let missing = 0;
   let compactionTokens = 0;
   let counted = 0;
@@ -1699,7 +1988,10 @@ function summarize(rows, { model = "", since = -Infinity, until = Infinity, runn
     models.add(row.model);
     if (row.type === "assistant") latestModel = row.model;
     if (!included(row)) continue;
-    if (row.type === "assistant" && (row.ended || row.usage)) lastUsage = row.usage ?? null;
+    if (row.type === "assistant" && (row.ended || row.usage)) {
+      lastUsage = row.usage ?? null;
+      measuredAt = row.completed ?? row.streamed ?? row.created;
+    }
     if (row.type === "assistant" && row.first >= row.created) ttft = row.first - row.created;
     if (!row.usage) {
       if (row.ended) missing++;
@@ -1758,6 +2050,8 @@ function summarize(rows, { model = "", since = -Infinity, until = Infinity, runn
     speed: speed2,
     turnHit,
     previous: !!turn?.previous,
+    measuredAt,
+    timing: turnTiming(settled, speed2),
     lastHit,
     hitChange,
     ttft,
@@ -1781,9 +2075,9 @@ function project(message) {
 function createCollector() {
   let identity, verified, history = [], complete = false, lastMessage, toolLengths = /* @__PURE__ */ new Map();
   return async function collect(client, id, directory, signal, { fullHistory = true, latestOnly = false, pageLimit = fullHistory ? 100 : 2, seed } = {}) {
-    const key = directory + "\n" + id;
-    const session = identity === key ? verified : await verifySession(client, id, directory, signal);
-    const base = identity === key ? { rows: history, complete } : await seed?.();
+    const key2 = directory + "\n" + id;
+    const session = identity === key2 ? verified : await verifySession(client, id, directory, signal);
+    const base = identity === key2 ? { rows: history, complete } : await seed?.();
     const extend = fullHistory && !base?.complete;
     const previous = !extend && base?.rows || [];
     const existing = new Set(previous.map((row) => row.id));
@@ -1813,11 +2107,11 @@ function createCollector() {
     const merged = !ended && overlap ? mergeHistory(previous, live) : live;
     const next = merged.slice(-4e3);
     const all = merged.length <= 4e3 && (ended || overlap && base?.complete === true);
-    if (newest?.id !== lastMessage || identity !== key) toolLengths = /* @__PURE__ */ new Map();
+    if (newest?.id !== lastMessage || identity !== key2) toolLengths = /* @__PURE__ */ new Map();
     lastMessage = newest?.id;
     let estimate;
-    const running = !newest?.error && !newest?.retry && newest?.type === "assistant" && !["completed", "failed"].includes(newest.status) && newest.time.completed == null && newest.time.streamed == null;
-    if (running && Array.isArray(newest.content)) {
+    const running = !newest?.error && !newest?.retry && !["completed", "failed", "cancelled"].includes(newest?.status) && (newest?.type === "user" || newest?.type === "assistant" && newest.time.completed == null);
+    if (running && newest.type === "assistant" && newest.time.streamed == null && Array.isArray(newest.content)) {
       const tail = newest.content.at(-1);
       if (tail?.type !== "tool" || tail.state?.status === "streaming") {
         const safe = newest.content.filter((part) => ["text", "reasoning"].includes(part.type) && typeof part.text === "string" || part.type === "tool" && part.state && typeof part.state.input === "string");
@@ -1827,7 +2121,7 @@ function createCollector() {
     }
     const model = session.model;
     const selectedModel = typeof model === "string" && model.includes("/") ? model : model?.providerID && (model.id || model.modelID) ? model.providerID + "/" + (model.id || model.modelID) : void 0;
-    identity = key;
+    identity = key2;
     verified = { title: session.title, model };
     history = next;
     complete = all;
@@ -1848,11 +2142,11 @@ function createSource({ clientFactory, locate, checkpoints }) {
   const share = shareReads();
   const collectors = /* @__PURE__ */ new Map();
   return (scope, id, signal, fullHistory = false) => {
-    const key = sessionKey(scope, id);
-    const request = key + (fullHistory ? "/history" : "/latest");
+    const key2 = sessionKey(scope, id);
+    const request = key2 + (fullHistory ? "/history" : "/latest");
     return share(request, signal, async (shared) => {
-      const collect = collectors.get(key)?.collect || createCollector();
-      collectors.delete(key);
+      const collect = collectors.get(key2)?.collect || createCollector();
+      collectors.delete(key2);
       const client = clientFactory(await locate(scope.runtime), scope.directory);
       shared.throwIfAborted();
       const data = await collect(client, id, scope.directory, shared, {
@@ -1861,7 +2155,7 @@ function createSource({ clientFactory, locate, checkpoints }) {
         seed: checkpoints && (() => checkpoints.seed(scope, id))
       });
       shared.throwIfAborted();
-      if (!collectors.get(key)?.complete || data.complete) collectors.set(key, { collect, complete: data.complete });
+      if (!collectors.get(key2)?.complete || data.complete) collectors.set(key2, { collect, complete: data.complete });
       if (collectors.size > 24) collectors.delete(collectors.keys().next().value);
       return data;
     });
@@ -1871,12 +2165,23 @@ function createSource({ clientFactory, locate, checkpoints }) {
 // plugins/opencode-metrics/src/background.mjs
 var PERIOD = 1e4;
 var MAX_ACTIVE = 5;
-function startBackground(orca, { clientFactory, locate, checkpoints, onSample, read = createSource({ clientFactory, locate, checkpoints }), time = Date.now, later = setTimeout, cancel = clearTimeout }) {
+var FINAL_DELAYS = [0, 1500, 2500, 6e3];
+function startBackground(orca, { clientFactory, locate, checkpoints, onSample, onUnavailable, read = createSource({ clientFactory, locate, checkpoints }), time = Date.now, later = setTimeout, cancel = clearTimeout }) {
   const entries = /* @__PURE__ */ new Map();
   const pending = /* @__PURE__ */ new Set();
   const lifetime = new AbortController();
   const events = /* @__PURE__ */ new Map();
   const eventKey = (workspaceId, id) => JSON.stringify([workspaceId, id]);
+  function projectAgents(workspaceId, agents) {
+    const counts2 = /* @__PURE__ */ new Map();
+    for (const a of agents) if (a.sessionId) counts2.set(a.sessionId, (counts2.get(a.sessionId) || 0) + 1);
+    return agents.map((a) => {
+      if (!a.sessionId || counts2.get(a.sessionId) !== 1) return a;
+      const event = events.get(eventKey(workspaceId, a.sessionId));
+      if (!event?.started || time() - event.at >= 6e4 || !Number.isFinite(a.stateStartedAt) || event.started <= a.stateStartedAt) return a;
+      return { ...a, state: event.state, stateStartedAt: event.started };
+    });
+  }
   let focused;
   const cadence = (entry) => sessionKey(entry.scope, entry.id) === focused ? 2500 : PERIOD;
   let all = true;
@@ -1896,10 +2201,10 @@ function startBackground(orca, { clientFactory, locate, checkpoints, onSample, r
       Math.max(0, at - time())
     );
   }
-  function transition(entry, active) {
-    if (entry.active === active) return;
+  function transition(entry, active, recheck = false) {
+    if (entry.active === active && !recheck) return;
     entry.active = active;
-    entry.finalReads = active ? 0 : 2;
+    entry.finalReads = active ? 0 : FINAL_DELAYS.length;
     entry.generation++;
     entry.due = time();
     entry.snapshot = null;
@@ -1911,44 +2216,54 @@ function startBackground(orca, { clientFactory, locate, checkpoints, onSample, r
     const local = new Map(
       workspaces.filter((ws) => ws.path && (!ws.hostId || ws.hostId === "local")).map((ws) => [ws.id, ws])
     );
-    for (const [key, entry] of entries) {
-      if (local.get(entry.scope.workspaceId)?.path !== entry.scope.directory) entries.delete(key);
+    for (const [key2, entry] of entries) {
+      if (local.get(entry.scope.workspaceId)?.path !== entry.scope.directory) entries.delete(key2);
     }
     const working = [];
     for (const ws of local.values()) {
       if (!refreshAll && !ids.has(ws.id)) continue;
       const { agents } = await orca.host.call("agents.list", { workspaceId: ws.id }, { signal });
       signal.throwIfAborted();
-      const scope = scopeFrom({ workspaceId: ws.id }, [ws], agents);
+      const roster = projectAgents(ws.id, agents);
+      const scope = scopeFrom({ workspaceId: ws.id }, [ws], roster);
       const candidates = new Map(scope.candidates.filter((a) => a.sessionId).map((a) => [
         sessionKey({ ...scope, runtime, harness: a.harness }, a.sessionId),
         a
       ]));
       for (const agent of candidates.values()) {
         const event = events.get(eventKey(ws.id, agent.sessionId));
-        if (event && time() - event.at < 6e4) agent.state = event.state;
+        if (event && time() - event.at < 6e4) {
+          const row = roster.find((a) => a.sessionId === agent.sessionId && a.agent === agent.harness);
+          if (!event.started || !Number.isFinite(row?.stateStartedAt) || event.started >= row.stateStartedAt)
+            agent.state = event.state;
+        }
       }
-      for (const [key, entry] of entries) {
+      for (const [key2, entry] of entries) {
         if (entry.scope.workspaceId !== ws.id) continue;
-        if (!candidates.has(key)) entries.delete(key);
-        else if (candidates.get(key).state !== "working") transition(entry, false);
+        if (!candidates.has(key2)) entries.delete(key2);
+        else if (candidates.get(key2).state !== "working") {
+          const event = events.get(eventKey(ws.id, entry.id));
+          const recheck = event && !event.handled && !entry.finalReads && event.state !== "working";
+          if (event) event.handled = true;
+          transition(entry, false, recheck);
+        }
       }
       for (const agent of candidates.values()) {
         const source = { workspaceId: ws.id, directory: scope.directory, harness: agent.harness, runtime };
-        const key = sessionKey(source, agent.sessionId);
+        const key2 = sessionKey(source, agent.sessionId);
         if (agent.state === "working") working.push({ scope: source, id: agent.sessionId });
-        else if (!entries.has(key) && checkpoints) {
+        else if (!entries.has(key2) && checkpoints) {
           const event = events.get(eventKey(ws.id, agent.sessionId));
           const interrupted = (await checkpoints.lookup(source, agent.sessionId))?.pending;
           if (interrupted || event && !event.handled && event.state !== "working") {
             if (event) event.handled = true;
-            entries.set(key, {
+            entries.set(key2, {
               scope: source,
               id: agent.sessionId,
               generation: 0,
               at: 0,
               active: false,
-              finalReads: 2,
+              finalReads: FINAL_DELAYS.length,
               due: time()
             });
           }
@@ -1957,17 +2272,17 @@ function startBackground(orca, { clientFactory, locate, checkpoints, onSample, r
     }
     working.sort((a, b) => Number(sessionKey(b.scope, b.id) === focused) - Number(sessionKey(a.scope, a.id) === focused));
     for (const { scope, id } of working) {
-      const key = sessionKey(scope, id);
-      let entry = entries.get(key);
+      const key2 = sessionKey(scope, id);
+      let entry = entries.get(key2);
       if (entry?.active) continue;
       const active = [...entries].filter(([, row]) => row.active);
       if (active.length >= MAX_ACTIVE) {
-        if (key !== focused) continue;
+        if (key2 !== focused) continue;
         entries.delete(active.at(-1)[0]);
       }
       if (!entry) {
         entry = { scope, id, generation: 0, at: 0 };
-        entries.set(key, entry);
+        entries.set(key2, entry);
       }
       transition(entry, true);
       if (checkpoints) await checkpoints.pending(scope, id);
@@ -1983,19 +2298,28 @@ function startBackground(orca, { clientFactory, locate, checkpoints, onSample, r
       const data = await read(entry.scope, entry.id, signal);
       signal.throwIfAborted();
       if (generation !== entry.generation || entry.at > started) return;
-      if (!entry.active && data.running) return;
-      entry.snapshot = data;
-      entry.at = time();
       if (!entry.active) {
         const tail = data.rows.findLast((row) => row.type === "assistant");
-        if (entry.finalReads && (!tail?.ended || !tail?.usage)) return;
+        if (data.running || !tail?.ended || !tail.usage) {
+          if (entry.finalReads) return;
+          if (data.running || !tail?.ended) {
+            onUnavailable?.(entry.scope, entry.id, ticket);
+            return;
+          }
+        }
         await checkpoints?.settle(entry.scope, entry.id, data, ticket, signal);
+        if (generation !== entry.generation || signal.aborted) return;
         entry.finalReads = 0;
       }
-      if (generation === entry.generation && !signal.aborted) onSample?.(entry.scope, entry.id, data, ticket);
+      entry.snapshot = data;
+      entry.at = time();
+      onSample?.(entry.scope, entry.id, data, ticket, !entry.active);
     } catch {
+      if (generation === entry.generation && !signal.aborted && !entry.finalReads)
+        onUnavailable?.(entry.scope, entry.id, ticket);
     } finally {
-      if (generation === entry.generation) entry.due = time() + (entry.active ? cadence(entry) : 1500);
+      if (generation === entry.generation)
+        entry.due = time() + (entry.active ? cadence(entry) : FINAL_DELAYS[FINAL_DELAYS.length - entry.finalReads] ?? 0);
     }
   }
   async function pump() {
@@ -2015,7 +2339,7 @@ function startBackground(orca, { clientFactory, locate, checkpoints, onSample, r
       const due = [...entries.values()].filter((e) => (e.active || e.finalReads > 0) && e.due <= time()).sort((a, b) => a.due - b.due)[0];
       if (due) await collect(due);
       const settled = [...entries].filter(([, e]) => !e.active && !e.finalReads).sort((a, b) => b[1].at - a[1].at);
-      for (const [key] of settled.slice(24)) entries.delete(key);
+      for (const [key2] of settled.slice(24)) entries.delete(key2);
     } catch {
       all = true;
       retryAt = time() + PERIOD;
@@ -2030,6 +2354,7 @@ function startBackground(orca, { clientFactory, locate, checkpoints, onSample, r
   }
   schedule(time());
   return {
+    projectAgents,
     focus(scope, id) {
       const next = id && sessionKey(scope, id);
       if (next === focused) return;
@@ -2044,17 +2369,30 @@ function startBackground(orca, { clientFactory, locate, checkpoints, onSample, r
       if (ids.length && event.sessionId) {
         const state = event.mainAgent?.state ?? event.state;
         const keys2 = ids.map((ws) => eventKey(ws, event.sessionId));
-        const received = event.receivedAt ?? time();
-        if (keys2.some((key) => received < (events.get(key)?.received ?? -Infinity))) return;
-        const change = { received, state, at: time() };
-        for (const key of keys2) {
-          events.delete(key);
-          events.set(key, change);
+        const received = Number.isFinite(event.receivedAt) ? event.receivedAt : time();
+        const stamp = event.mainAgent?.stateStartedAt ?? event.stateStartedAt;
+        const started = Number.isFinite(stamp) && stamp > 0 ? stamp : void 0;
+        if (!["working", "done", "waiting", "blocked"].includes(state) || keys2.some((key2) => {
+          const prior = events.get(key2);
+          return prior && (received < prior.received || started < prior.started);
+        })) return;
+        const change = { received, state, at: time(), started, handled: keys2.some((key2) => {
+          const prior = events.get(key2);
+          return prior?.handled && prior.state === state && (started ? prior.started === started : prior.received === received);
+        }) };
+        for (const key2 of keys2) {
+          events.delete(key2);
+          events.set(key2, change);
           if (events.size > 256) events.delete(events.keys().next().value);
         }
         for (const entry of entries.values()) {
-          if (state !== "working" && ids.includes(entry.scope.workspaceId) && entry.id === event.sessionId)
-            transition(entry, false);
+          if (!ids.includes(entry.scope.workspaceId) || entry.id !== event.sessionId) continue;
+          if (state !== "working") transition(entry, false);
+          else if (!entry.active) {
+            entry.generation++;
+            entry.finalReads = 0;
+            entry.snapshot = null;
+          }
         }
       }
       if (ids.length) for (const ws of ids) pending.add(ws);
@@ -2085,12 +2423,12 @@ function startBackground(orca, { clientFactory, locate, checkpoints, onSample, r
 }
 
 // lib/metrics-core/checkpoints.mjs
-import { createHash as createHash4 } from "node:crypto";
+import { createHash as createHash5 } from "node:crypto";
 import { deflateRawSync, inflateRawSync } from "node:zlib";
 var limit = 235 * 1024;
 function partition(scope) {
   const path = directoryKey(scope.directory);
-  return createHash4("sha256").update(JSON.stringify(["local", scope.runtime || "", scope.workspaceId, path, scope.harness])).digest("hex");
+  return createHash5("sha256").update(JSON.stringify(["local", scope.runtime || "", scope.workspaceId, path, scope.harness])).digest("hex");
 }
 function fit(records) {
   while (records.length > 48) records.splice(records.findLastIndex((r) => !r.pending), 1);
@@ -2105,31 +2443,31 @@ function createCheckpoints(storage, { prefix, modelReferences: modelReferences2 
   let queue = Promise.resolve(), sequence = 0;
   const committed = /* @__PURE__ */ new Map();
   async function read(part) {
-    const key = prefix + part[0];
-    if (!buckets.has(key)) {
-      const promise = Promise.resolve(storage.get(key)).then((raw) => {
+    const key2 = prefix + part[0];
+    if (!buckets.has(key2)) {
+      const promise = Promise.resolve(storage.get(key2)).then((raw) => {
         const rows = raw == null ? [] : JSON.parse(raw);
         if (!Array.isArray(rows)) throw Error("\u65E0\u6548\u7684\u6307\u6807\u5FEB\u7167");
         return rows;
       }).catch((err) => {
-        buckets.delete(key);
+        buckets.delete(key2);
         throw err;
       });
-      buckets.set(key, promise);
+      buckets.set(key2, promise);
     }
-    return { key, rows: await buckets.get(key) };
+    return { key: key2, rows: await buckets.get(key2) };
   }
   function change(scope, id, fn) {
     const part = partition(scope);
     const job = queue.then(async () => {
-      const { key, rows } = await read(part);
+      const { key: key2, rows } = await read(part);
       const old = rows.find((row) => row.part === part && row.id === id);
       const next = fn(old);
       if (!next) return;
       const records = [{ ...next, part, id }, ...rows.filter((row) => row !== old)].map((r) => ({ ...r }));
       fit(records);
-      await storage.set(key, JSON.stringify(records));
-      buckets.set(key, Promise.resolve(records));
+      await storage.set(key2, JSON.stringify(records));
+      buckets.set(key2, Promise.resolve(records));
     });
     queue = job.catch(() => {
     });
@@ -2169,7 +2507,7 @@ function createCheckpoints(storage, { prefix, modelReferences: modelReferences2 
         const identity = partition(scope) + ":" + id;
         if ((committed.get(identity) || 0) > ticket) return;
         const packed = JSON.stringify(data.rows);
-        const fingerprint = createHash4("sha256").update(String(data.complete)).update(packed).digest("base64");
+        const fingerprint = createHash5("sha256").update(String(data.complete)).update(packed).digest("base64");
         committed.delete(identity);
         committed.set(identity, ticket);
         if (committed.size > 768) committed.delete(committed.keys().next().value);
@@ -2195,7 +2533,7 @@ function createCheckpoints(storage, { prefix, modelReferences: modelReferences2 
 var createCheckpoints2 = (storage) => createCheckpoints(storage, { prefix: "opencode.usage.v1.", modelReferences });
 
 // plugins/opencode-metrics/src/follow-chat.mjs
-import { createHash as createHash5 } from "node:crypto";
+import { createHash as createHash6 } from "node:crypto";
 
 // lib/metrics-core/focus.mjs
 function resolveFocus(context, scope, pin, previous, supports) {
@@ -2225,9 +2563,9 @@ function resolveFocus(context, scope, pin, previous, supports) {
     } else {
       if (!rows.every((row) => ["done", "waiting", "blocked"].includes(row.state) && row.stateStartedAt > 0)) return;
       const latest = Math.max(...rows.map((row) => row.stateStartedAt));
-      const recent = rows.filter((row) => row.stateStartedAt === latest);
-      if (recent.length !== 1 || !recent[0].sessionId) return;
-      candidate = recent[0];
+      const recent2 = rows.filter((row) => row.stateStartedAt === latest);
+      if (recent2.length !== 1 || !recent2[0].sessionId) return;
+      candidate = recent2[0];
       mode = "recent";
     }
   }
@@ -2244,9 +2582,9 @@ function resolveFocus(context, scope, pin, previous, supports) {
 }
 
 // plugins/opencode-metrics/src/follow-chat.mjs
-var scopeKey = (s) => "metrics.pin." + createHash5("sha256").update(JSON.stringify([s.workspaceId, directoryKey(s.directory), s.runtime])).digest("hex");
+var scopeKey = (s) => "metrics.pin." + createHash6("sha256").update(JSON.stringify([s.workspaceId, directoryKey(s.directory), s.runtime])).digest("hex");
 var validId = (id) => typeof id === "string" && /^[\w-]{1,180}$/.test(id);
-function followChat(orca, { bar, checkpoints, background, read, notify, onReceipt, readExport: readExport2 = exportedReading, makeScope = scopeFrom, observeScope, agyChatFor }) {
+function followChat(orca, { bar, checkpoints, snapshots: snapshots2, background, read, notify, onReceipt, readExport: readExport2 = exportedReading, makeScope = scopeFrom, observeScope, agyChatFor }) {
   let generation = 0, target, source, context, controller, stopped = false;
   let clickRead, revision = 0;
   let unwatch, prefsKey, pin, ready, writes = Promise.resolve();
@@ -2301,7 +2639,13 @@ function followChat(orca, { bar, checkpoints, background, read, notify, onReceip
       const bindingRevision = revision;
       const refresh = async (changed = false) => {
         if (!stopped && bindingRevision === revision && bar.matches(current, next.id)) {
-          const receipt = await readExport2(current, next.id);
+          let receipt;
+          try {
+            receipt = await readExport2(current, next.id);
+          } catch {
+            if (bindingRevision === revision) void bar.unavailable(current, next.id);
+            return;
+          }
           if (stopped || bindingRevision !== revision || !bar.matches(current, next.id)) return;
           void bar.update(current, next.id, receipt);
           if (changed) onReceipt?.(current, next.id);
@@ -2309,7 +2653,7 @@ function followChat(orca, { bar, checkpoints, background, read, notify, onReceip
       };
       if (!same || !unwatch) {
         if (next.harness === "codex") codexRefresh = () => refresh(true);
-        unwatch = watchExport(current, next.id, () => refresh(true));
+        unwatch = watchExport(current, next.id, () => refresh(true), snapshots2);
         refresh();
         if (next.mode !== "manual") notify?.();
       }
@@ -2329,19 +2673,20 @@ function followChat(orca, { bar, checkpoints, background, read, notify, onReceip
       signal.throwIfAborted();
       const hot = background.snapshot(current, next.id);
       if (hot) await bar.update(current, next.id, hot);
-      const key = sessionKey(current, next.id);
-      const age = Date.now() - (verified.get(key) ?? -Infinity);
+      const key2 = sessionKey(current, next.id);
+      const age = Date.now() - (verified.get(key2) ?? -Infinity);
       if (localOnly || hot && Date.now() - hot.at < 2500 || age < (next.working || saved?.pending ? 2500 : 6e4)) return;
       const ticket = checkpoints.begin();
       const data = await read(current, next.id, signal);
       signal.throwIfAborted();
-      verified.delete(key);
-      verified.set(key, Date.now());
+      verified.delete(key2);
+      verified.set(key2, Date.now());
       if (verified.size > 96) verified.delete(verified.keys().next().value);
       background.sampled(current, next.id, data);
       await bar.update(current, next.id, data, ticket);
       if (!data.running && !next.working) await checkpoints.settle(current, next.id, data, ticket, signal);
     } catch {
+      if (!signal.aborted) void bar.unavailable(current, next.id);
     } finally {
       if (controller === own) controller = void 0;
     }
@@ -2382,16 +2727,16 @@ function followChat(orca, { bar, checkpoints, background, read, notify, onReceip
       scope.runtime = settings.cliPath || "";
       scope.metricsDirectory = settings.metricsDirectory || "";
       observeScope?.(scope);
-      const key = scopeKey(scope);
-      if (prefsKey !== key) {
+      const key2 = scopeKey(scope);
+      if (prefsKey !== key2) {
         await writes;
-        const raw = await orca.storage.get(key);
+        const raw = await orca.storage.get(key2);
         if (ticket !== generation || stopped) return;
         const saved = typeof raw === "string" && raw ? JSON.parse(raw) : null;
         pin = metricsHarness(saved?.harness) && validId(saved?.id) ? saved : void 0;
-        prefsKey = key;
+        prefsKey = key2;
       }
-      const prior = source && scopeKey(source) === key && target?.mode !== "manual" ? target : void 0;
+      const prior = source && scopeKey(source) === key2 && target?.mode !== "manual" ? target : void 0;
       const focus = resolveFocus(next, scope, pin, prior, metricsHarness);
       if (!focus && !pin && active && !metricsHarness(active.agent)) {
         clear();
@@ -2399,20 +2744,22 @@ function followChat(orca, { bar, checkpoints, background, read, notify, onReceip
       }
       void display(focus, scope);
     } catch {
+      if (!stopped && ticket === generation && target?.id) void bar.unavailable(source, target.id);
+      return false;
     }
   }
   async function setPin(scope, value) {
     if (stopped || context && scope.workspaceId !== context.workspaceId) return false;
     if (value && (!metricsHarness(value.harness) || !validId(value.id))) return false;
-    const key = scopeKey(scope);
-    if (prefsKey === key && value && pin?.id === value.id && pin.harness === value.harness && pin.terminal === value.terminal && pin.archived === value.archived) return true;
+    const key2 = scopeKey(scope);
+    if (prefsKey === key2 && value && pin?.id === value.id && pin.harness === value.harness && pin.terminal === value.terminal && pin.archived === value.archived) return true;
     ++generation;
-    prefsKey = key;
+    prefsKey = key2;
     pin = value;
-    const job = writes.then(() => orca.storage.set(key, JSON.stringify(value ?? null)));
+    const job = writes.then(() => orca.storage.set(key2, JSON.stringify(value ?? null)));
     writes = job.catch(() => {
     });
-    if (value) void display({ ...value, mode: "manual" }, scope, true);
+    if (value) void display(resolveFocus(context, scope, value, void 0, metricsHarness), scope, true);
     else {
       clear();
       void change(context);
@@ -2420,7 +2767,7 @@ function followChat(orca, { bar, checkpoints, background, read, notify, onReceip
     try {
       await job;
     } catch (error) {
-      if (!stopped && prefsKey === key && pin === value) {
+      if (!stopped && prefsKey === key2 && pin === value) {
         prefsKey = pin = void 0;
         clear();
         void change(context);
@@ -2429,7 +2776,7 @@ function followChat(orca, { bar, checkpoints, background, read, notify, onReceip
     }
     return true;
   }
-  async function refreshSelected() {
+  async function refreshSelected(before) {
     const bound = source, selected = target;
     if (!bound || !selected?.id) return "\u5DF2\u5237\u65B0\u4F1A\u8BDD\u5217\u8868\uFF0C\u518D\u70B9\u53EF\u6253\u5F00\u76D1\u63A7\u3002";
     clickRead?.abort();
@@ -2442,7 +2789,8 @@ function followChat(orca, { bar, checkpoints, background, read, notify, onReceip
         own.signal.throwIfAborted();
         await bar.update(bound, id, result);
         onReceipt?.(bound, id);
-        return result.at ? "\u5DF2\u5237\u65B0\u5F53\u524D\u4F1A\u8BDD\u7684\u6307\u6807" : "\u5DF2\u68C0\u67E5\u5F53\u524D\u4F1A\u8BDD\uFF0C\u5C1A\u65E0\u901F\u5EA6\u91C7\u6837\u3002";
+        if (!result.at) return "\u5DF2\u68C0\u67E5\u5F53\u524D\u4F1A\u8BDD\uFF0C\u5C1A\u65E0\u53EF\u6838\u5B9E\u7684\u8BFB\u6570\u3002";
+        return before === bar.fingerprint() ? "\u6682\u65E0\u65B0\u8BFB\u6570" : "\u5DF2\u5237\u65B0\u5F53\u524D\u4F1A\u8BDD\u7684\u6307\u6807";
       }
       const ticket = checkpoints.begin();
       const data = await read(bound, id, own.signal);
@@ -2451,8 +2799,9 @@ function followChat(orca, { bar, checkpoints, background, read, notify, onReceip
       await bar.update(bound, id, data, ticket);
       if (!data.running && !selected.working) await checkpoints.settle(bound, id, data, ticket, own.signal);
       onReceipt?.(bound, id);
-      return "\u5DF2\u5237\u65B0\u5F53\u524D\u4F1A\u8BDD\u7684\u6307\u6807";
+      return before === bar.fingerprint() ? "\u6682\u65E0\u65B0\u8BFB\u6570" : "\u5DF2\u5237\u65B0\u5F53\u524D\u4F1A\u8BDD\u7684\u6307\u6807";
     } catch {
+      if (!own.signal.aborted) void bar.unavailable(bound, selected.id);
       return own.signal.aborted ? "\u4F1A\u8BDD\u5DF2\u5207\u6362\u3002" : "\u672C\u6B21\u672A\u80FD\u8BFB\u53D6\u5F53\u524D\u4F1A\u8BDD\uFF0C\u518D\u70B9\u53EF\u6253\u5F00\u76D1\u63A7\u3002";
     } finally {
       if (clickRead === own) clickRead = void 0;
@@ -2468,8 +2817,9 @@ function followChat(orca, { bar, checkpoints, background, read, notify, onReceip
     setPin,
     refreshSelected,
     revision: () => revision,
+    watchStatus: () => unwatch?.status?.() || (target?.working ? "polling" : "idle"),
     rosterChanged(ids, event) {
-      if (codexRefresh && ids.includes(source?.workspaceId) && target?.id === event?.sessionId && event.state === "done") {
+      if (codexRefresh && ids.includes(source?.workspaceId) && target?.id === event?.sessionId && (event.mainAgent?.state ?? event.state) === "done") {
         clearTimeout(settleTimer);
         settleTimer = setTimeout(codexRefresh, 1e3);
       }
@@ -2527,31 +2877,48 @@ async function readMetricScope(host, signal, makeScope) {
   return scope;
 }
 var stop;
-function startMetrics(orca, { clientFactory = createClient, locate = executable, openPanel = openPluginPanel } = {}) {
+function startMetrics(orca, {
+  clientFactory = createClient,
+  locate = executable,
+  openPanel = openPluginPanel,
+  now = () => performance.now()
+} = {}) {
   let binding, workspaceId, selected, selectedSession, inflight;
   let controller = new AbortController(), lastData, choosing;
   const handles = [];
   const receiver = manageCodexReceiver(orca);
   const checkpoints = createCheckpoints2(orca.storage);
+  const snapshots2 = createCodexSnapshots(orca.storage);
   const bar = createMetricsBar(orca.host);
   const read = createSource({ clientFactory, locate, checkpoints });
-  const background = startBackground(orca, { read, checkpoints, onSample: bar.update });
+  const background = startBackground(orca, {
+    read,
+    checkpoints,
+    onUnavailable: bar.unavailable,
+    onSample(source, id, data, ticket, final) {
+      void bar.update(source, id, data, ticket);
+      if (final && bar.matches(source, id)) receiptChanged(source, id, true);
+    }
+  });
   void bar.clear();
-  const receiptChanged = (source, id) => orca.panels.post("export-updated", { workspaceId: source.workspaceId, harness: source.harness, id });
+  const receiptChanged = (source, id, settled = false) => orca.panels.post("export-updated", { workspaceId: source.workspaceId, harness: source.harness, id, settled });
   const native = createNativeAgy(orca, (source, id) => {
     const bound = { ...source, harness: "antigravity" };
     if (bar.matches(bound, id)) void readExport2(bound, id).then((data) => bar.update(bound, id, data));
     receiptChanged(bound, id);
   });
   async function makeScope(ctx, workspaces, agents) {
+    await snapshots2.ready;
+    agents = background.projectAgents(ctx.workspaceId, agents);
     const scope = scopeFrom(ctx, workspaces, agents, metricsHarness);
     if (!scope.directory || !agents.some((a) => a.agent === "antigravity" && !a.sessionId && !a.terminalId)) return scope;
     return scopeFrom(ctx, workspaces, await native.restoreRoster(ctx.workspaceId, agents), metricsHarness);
   }
-  const readExport2 = (source, id, force, panelSignal) => native.reading(source, id, exportedReading(source, id), force, panelSignal);
+  const readExport2 = (source, id, force, panelSignal) => native.reading(source, id, exportedReading(source, id, snapshots2), force, panelSignal);
   const follow = followChat(orca, {
     bar,
     checkpoints,
+    snapshots: snapshots2,
     background,
     read,
     makeScope,
@@ -2562,6 +2929,17 @@ function startMetrics(orca, { clientFactory = createClient, locate = executable,
     notify: () => orca.panels.post("focus-changed", {})
   });
   let opening, openIntent, clickNumber = 0;
+  function describe(scope) {
+    const target = follow.current(scope);
+    return {
+      mode: follow.mode(scope),
+      origin: target?.mode,
+      recent: target?.recentState,
+      watch: follow.watchStatus(),
+      stale: bar.stale(),
+      snapshotError: target?.harness === "codex" && snapshots2.failed()
+    };
+  }
   function invalidate(reset) {
     controller.abort();
     controller = new AbortController();
@@ -2597,9 +2975,8 @@ function startMetrics(orca, { clientFactory = createClient, locate = executable,
     await follow.ready();
     signal.throwIfAborted();
     const identity = { ...scope, runtime };
-    scope.mode = follow.mode(identity);
+    Object.assign(scope, describe(identity));
     const current = follow.current(identity);
-    if (current?.mode === "recent") scope.recent = current.recentState;
     if (!choice && !archive && current?.archived) archive = { ...current, workspaceId: scope.workspaceId };
     const archives = localOnly || archive ? [] : lastData?.scope.workspaceId === scope.workspaceId ? lastData.archives || [] : [];
     if (scope.directory && (localOnly || archive)) {
@@ -2664,8 +3041,7 @@ function startMetrics(orca, { clientFactory = createClient, locate = executable,
         terminal: agent.terminalId || null,
         archived: !!archived
       })) throw Error("\u5DE5\u4F5C\u533A\u5DF2\u5207\u6362\u3002");
-      scope.mode = follow.mode(identity);
-      delete scope.recent;
+      Object.assign(scope, describe(identity));
       signal.throwIfAborted();
     }
     if (exportedHarness(agent.harness)) {
@@ -2681,7 +3057,7 @@ function startMetrics(orca, { clientFactory = createClient, locate = executable,
     }
     const verifyBeforePin = wantsPin && !agent.sessionId && !saved?.summary;
     if (wantsPin && !verifyBeforePin) await pinSelected();
-    if (choice && !localOnly && saved?.summary) await bar.update(source, id, saved);
+    if (choice && !localOnly && saved?.summary) await bar.update(source, id, { ...saved, persisted: true });
     signal.throwIfAborted();
     if (localOnly) {
       const records = await checkpoints.list(source);
@@ -2728,6 +3104,7 @@ function startMetrics(orca, { clientFactory = createClient, locate = executable,
       }
     } catch (error) {
       signal.throwIfAborted();
+      void bar.unavailable(source, id, ticket);
       const saved2 = await checkpoints.lookup(source, id);
       signal.throwIfAborted();
       if (!saved2?.summary) return { scope, agentId: agent.id, ...failure(error) };
@@ -2797,25 +3174,33 @@ function startMetrics(orca, { clientFactory = createClient, locate = executable,
       if (opening === task) opening = void 0;
     }
   }
-  let armed, clickQueue = Promise.resolve(), disposed = false;
+  let armed, expiry, clickQueue = Promise.resolve(), disposed = false;
+  function disarm() {
+    clearTimeout(expiry);
+    armed = void 0;
+    bar.arm(false);
+  }
   function clickBar() {
+    const clicked = now();
     const action = clickQueue.then(async () => {
       const ctx = await orca.host.call("workspace.readContext");
       if (!ctx?.workspaceId || disposed) return {};
-      await follow.change(ctx);
+      const before = bar.fingerprint();
+      const observed = await follow.change(ctx);
       if (disposed || (await orca.host.call("workspace.readContext"))?.workspaceId !== ctx.workspaceId) return {};
-      const key = JSON.stringify([ctx.workspaceId, follow.revision()]);
-      if (armed === key) {
-        armed = void 0;
-        bar.arm(false);
+      const key2 = JSON.stringify([ctx.workspaceId, follow.revision()]);
+      if (armed?.key === key2 && clicked - armed.clicked <= 3e3) {
+        disarm();
         return { result: openMonitor() };
       }
-      armed = key;
+      clearTimeout(expiry);
+      const press = armed = { key: key2, clicked };
+      expiry = setTimeout(disarm, 3e3);
       bar.arm(true);
       bar.feedback("\u6B63\u5728\u5237\u65B0");
-      const result = follow.refreshSelected().then((message) => {
-        if (armed === key && !disposed && key === JSON.stringify([ctx.workspaceId, follow.revision()])) {
-          bar.feedback(message === "\u5DF2\u5237\u65B0\u5F53\u524D\u4F1A\u8BDD\u7684\u6307\u6807" ? "\u5DF2\u5237\u65B0" : message.startsWith("\u5DF2\u5237\u65B0\u4F1A\u8BDD\u5217\u8868") ? "\u5F85\u9009\u4F1A\u8BDD" : "\u6682\u672A\u53D6\u5F97\u65B0\u8BFB\u6570", 1800);
+      const result = (observed === false ? Promise.resolve("\u672C\u6B21\u672A\u80FD\u6838\u5B9E\u4F1A\u8BDD\uFF0C\u518D\u70B9\u53EF\u6253\u5F00\u76D1\u63A7\u3002") : follow.refreshSelected(before)).then(async (message) => {
+        if (armed === press && !disposed && key2 === JSON.stringify([ctx.workspaceId, follow.revision()])) {
+          await bar.feedback(message === "\u5DF2\u5237\u65B0\u5F53\u524D\u4F1A\u8BDD\u7684\u6307\u6807" ? "\u5DF2\u5237\u65B0" : message.startsWith("\u5DF2\u5237\u65B0\u4F1A\u8BDD\u5217\u8868") ? "\u5F85\u9009\u4F1A\u8BDD" : message === "\u6682\u65E0\u65B0\u8BFB\u6570" ? message : bar.stale() ? "\u8BFB\u53D6\u5931\u8D25\uFF0C\u4FDD\u7559\u65E7\u503C" : "\u6682\u672A\u53D6\u5F97\u65B0\u8BFB\u6570", 1800);
         }
         return message;
       });
@@ -2856,7 +3241,10 @@ function startMetrics(orca, { clientFactory = createClient, locate = executable,
       inflight = task;
       if (input?.choice) choosing = task;
       try {
-        return await task;
+        const result = await task;
+        if (result.scope && result.session && result.scope.workspaceId === workspaceId)
+          result.scope.stale = bar.stale();
+        return result;
       } catch (error) {
         return signal.aborted ? { cancelled: true } : failure(error);
       } finally {
@@ -2900,11 +3288,12 @@ function startMetrics(orca, { clientFactory = createClient, locate = executable,
     }),
     handlePanel("roster", async (_, context) => {
       const scope = await readMetricScope(orca.host, context.signal, makeScope);
-      return { ...scope, mode: follow.mode({ ...scope, runtime: (await orca.settings.get()).cliPath || "" }) };
+      return { ...scope, ...describe({ ...scope, runtime: (await orca.settings.get()).cliPath || "" }) };
     })
   );
   return () => {
     disposed = true;
+    clearTimeout(expiry);
     native.dispose();
     void receiver.dispose();
     follow?.dispose();

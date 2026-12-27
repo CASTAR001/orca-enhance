@@ -34,6 +34,11 @@ label > select, label > input { display: block; width: 100%; margin-top: 4px; }
 .token-usage th { color: var(--quiet); font-weight: 500; }
 .token-usage th:first-child { text-align: left; width: 26%; padding-left: 0; }
 .token-usage small { display: block; margin-top: 6px; }
+.context-use, .metrics-health { margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--line); }
+.context-use progress { display: block; margin: 8px 0; }
+.metrics-health summary { cursor: pointer; color: var(--quiet); }
+.metrics-health dt, .timing dt { flex-shrink: 0; }
+.metrics-health dd, .timing dd, .numbers strong { min-width: 0; overflow-wrap: anywhere; }
 dl { margin: 10px 0; }
 dl > div { display: flex; justify-content: space-between; gap: 12px; padding-block: 5px; }
 dt { color: var(--quiet); }

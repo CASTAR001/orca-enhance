@@ -12,6 +12,7 @@ export function measurement(message) {
       output: tokens.output, reasoning: tokens.reasoning,
     },
     first: time.firstToken, streamed: time.streamed,
+    ...(Number.isFinite(time.completed) && time.completed >= time.created && { completed: time.completed }),
     ended: time.completed != null || !!message.error || message.status === 'completed' || message.status === 'failed',
     failed: !!message.error || message.status === 'failed' || message.status === 'cancelled',
     terminal: !!message.error || (!!message.finish && !['tool-calls', 'unknown'].includes(message.finish)),
@@ -43,6 +44,26 @@ function generationRate(steps) {
     generated += step.usage.output + step.usage.reasoning
   }
   if (elapsed > 0 && generated > 0) return { tps: generated * 1000 / elapsed, includesWait }
+}
+
+// Include waits between tool calls only in the elapsed turn rate. The model
+// rate requires a first-token and a stream-end clock for every generation.
+function turnTiming(steps, speed) {
+  if (!steps.length || !steps.every(s => s.ended && !s.failed && s.usage)) return
+  const start = steps[0].created
+  const end = steps.at(-1).completed ?? steps.at(-1).streamed
+  const elapsed = end - start
+  const tokens = steps.reduce((n, s) => n + s.usage.output + s.usage.reasoning, 0)
+  const timing = {}
+  if (speed && !speed.includesWait) timing.generation = speed.tps
+  if (Number.isFinite(elapsed) && elapsed >= 500 && tokens > 0 &&
+      steps.every(s => s.created >= start && s.created <= end && (s.streamed == null || s.streamed <= end))) {
+    timing.turn = tokens * 1000 / elapsed
+    timing.turnAt = end
+  }
+  const first = steps[0].first
+  if (first != null && first >= start && first <= end) timing.ttft = first - start
+  return timing
 }
 
 function recentTurn(rows, running, complete, onTurn) {
@@ -90,7 +111,7 @@ export function modelReferences(rows, complete) {
 export function summarize(rows, { model = '', since = -Infinity, until = Infinity, running = false, complete = true } = {}) {
   const totals = { input: 0, read: 0, write: 0, output: 0, reasoning: 0 }
   const models = new Set()
-  let latestModel, lastUsage
+  let latestModel, lastUsage, measuredAt
   let missing = 0
   let compactionTokens = 0
   let counted = 0
@@ -103,7 +124,10 @@ export function summarize(rows, { model = '', since = -Infinity, until = Infinit
     models.add(row.model)
     if (row.type === 'assistant') latestModel = row.model
     if (!included(row)) continue
-    if (row.type === 'assistant' && (row.ended || row.usage)) lastUsage = row.usage ?? null
+    if (row.type === 'assistant' && (row.ended || row.usage)) {
+      lastUsage = row.usage ?? null
+      measuredAt = row.completed ?? row.streamed ?? row.created
+    }
     if (row.type === 'assistant' && row.first >= row.created) ttft = row.first - row.created
     if (!row.usage) {
       if (row.ended) missing++
@@ -144,5 +168,6 @@ export function summarize(rows, { model = '', since = -Infinity, until = Infinit
     totalInput: inputTotal, output: totals.output, reasoning: totals.reasoning }
   return { totals, usage, lastUsage: lastUsage ?? null, inputTotal, hit: inputTotal ? totals.read / inputTotal : undefined, missing, counted,
     compactionTokens, models: [...models].sort(), latestModel, speed, turnHit, previous: !!turn?.previous,
+    measuredAt, timing: turnTiming(settled, speed),
     lastHit, hitChange, ttft, average: elapsed ? generated * 1000 / elapsed : undefined, recentRates }
 }

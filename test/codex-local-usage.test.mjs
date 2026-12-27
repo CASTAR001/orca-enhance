@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { appendFileSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, mkdtempSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { readLocalCodexUsage, watchLocalCodexUsage } from '../lib/metrics-core/codex-local-usage.mjs'
@@ -81,7 +81,7 @@ test('Codex speed uses the matched turn duration and monotonic output including 
   assert.equal(cold.read().tps,20);assert.equal(cold.read().tpsBasis,'request-interval')
 })
 
-test('a cold bounded tail excludes partial lines and uses timestamps if a complete turn has no duration', () => {
+test('a long cold turn crosses 1 MiB without mistaking embedded text for usage', () => {
   const f = fixture()
   const event = (seconds, type, payload) => JSON.stringify({ timestamp: new Date(seconds * 1000).toISOString(),
     ordinal: seconds, type: 'event_msg', payload: { type, ...payload } }) + '\n'
@@ -90,13 +90,48 @@ test('a cold bounded tail excludes partial lines and uses timestamps if a comple
   } })
   const tool = JSON.stringify({ type: 'response_item', body: JSON.parse(count(3, 900, 900)), pad: 'x'.repeat(1048576) })
   writeFileSync(f.file, head() + '\n' + event(1, 'task_started', { turn_id: 'outside' }) + tool + '\n' + count(4, 100, 40))
-  assert.equal(f.read(), undefined)
+  assert.equal(f.read().tps, 40 / 3)
+  assert.equal(f.read().tpsBasis, 'turn-progress')
   appendFileSync(f.file, count(6, 130, 30) + event(7, 'task_complete', { turn_id: 'outside' }))
-  assert.equal(f.read().tps, 15)
-  assert.equal(f.read().tpsBasis, 'request-interval')
+  assert.equal(f.read().tps, 70 / 6)
+  assert.equal(f.read().tpsBasis, 'turn-average')
   appendFileSync(f.file, event(10, 'task_started', { turn_id: 'inside' }) + count(11, 150, 20) +
     event(14, 'task_complete', { turn_id: 'inside' }))
   assert.equal(f.read().tps, 5)
   assert.equal(f.read().tpsStartedAt, 10000)
   assert.equal(f.read().tpsBasis, 'turn-average')
+})
+
+test('cold recovery reads past a long tail but does not scan an unbounded history', () => {
+  const f = fixture()
+  writeFileSync(f.file, head() + '\n' + count(90) + '\n')
+  truncateSync(f.file, 1200000)
+  appendFileSync(f.file, '\n')
+  assert.equal(f.read().lastRequestHit, .75)
+  const cold = fixture()
+  writeFileSync(cold.file, head() + '\n' + count(90) + '\n')
+  truncateSync(cold.file, 9 * 1024 * 1024)
+  appendFileSync(cold.file, '\n')
+  assert.equal(cold.read(), undefined)
+})
+
+test('context uses latest model window, not lifetime totals, and TTFT requires a matched valid duration', () => {
+  const f = fixture()
+  const line = (s,payload) => JSON.stringify({ timestamp: new Date(s*1000).toISOString(), type:'event_msg', payload }) + '\n'
+  const usage = { type:'token_count', info: { model_context_window: 256000,
+    last_token_usage: { input_tokens: 100000, cached_input_tokens: 90000, output_tokens: 100, total_tokens: 100100 },
+    total_token_usage: { input_tokens: 4000000, cached_input_tokens: 3100000, output_tokens: 3000, total_tokens: 4003000 } } }
+  writeFileSync(f.file, head()+'\n'+line(1,{type:'task_started', turn_id:'a'})+line(2,usage)+
+    line(3,{type:'task_complete',turn_id:'a',duration_ms:2000,time_to_first_token_ms:310}))
+  assert.deepEqual(f.read().context, { used:100100, limit:256000, at:2000 })
+  assert.equal(f.read().ttft,310)
+  assert.equal(f.read().tps,50)
+  appendFileSync(f.file,line(3.5,usage))
+  assert.equal(f.read().observedAt,2000)
+  assert.equal(f.read().context.at,2000)
+  appendFileSync(f.file,line(4,{type:'context_compacted'}))
+  assert.equal(f.read().context,undefined)
+  delete usage.info.model_context_window
+  appendFileSync(f.file,line(5,usage))
+  assert.equal(f.read().context,undefined)
 })

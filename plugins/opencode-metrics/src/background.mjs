@@ -5,18 +5,34 @@ import { createSource } from './source.mjs'
 
 const PERIOD = 10_000
 const MAX_ACTIVE = 5
+// The status event often wins the race against OpenCode's durable message.
+// Read immediately, then at ~1.5, 4 and 10s. Stop at the first final receipt.
+const FINAL_DELAYS = [0, 1500, 2500, 6000]
 
 // The host's lifecycle event carries no provider or path. Verify these on its roster
 // before reading OpenCode. A single queue staggers all reads, even across workspaces.
 export function startBackground(
   orca,
-  { clientFactory, locate, checkpoints, onSample, read = createSource({ clientFactory, locate, checkpoints }), time = Date.now, later = setTimeout, cancel = clearTimeout }
+  { clientFactory, locate, checkpoints, onSample, onUnavailable, read = createSource({ clientFactory, locate, checkpoints }), time = Date.now, later = setTimeout, cancel = clearTimeout }
 ) {
   const entries = new Map()
   const pending = new Set()
   const lifetime = new AbortController()
   const events = new Map()
   const eventKey = (workspaceId, id) => JSON.stringify([workspaceId, id])
+  // The status event cannot introduce an identity. Only update a unique row
+  // already present on this workspace's roster, and only with a newer clock.
+  function projectAgents(workspaceId, agents) {
+    const counts = new Map()
+    for (const a of agents) if (a.sessionId) counts.set(a.sessionId, (counts.get(a.sessionId) || 0) + 1)
+    return agents.map(a => {
+      if (!a.sessionId || counts.get(a.sessionId) !== 1) return a
+      const event = events.get(eventKey(workspaceId, a.sessionId))
+      if (!event?.started || time() - event.at >= 60_000 || !Number.isFinite(a.stateStartedAt) ||
+          event.started <= a.stateStartedAt) return a
+      return { ...a, state: event.state, stateStartedAt: event.started }
+    })
+  }
   let focused
   const cadence = entry => sessionKey(entry.scope, entry.id) === focused ? 2500 : PERIOD
   let all = true
@@ -36,10 +52,10 @@ export function startBackground(
       Math.max(0, at - time())
     )
   }
-  function transition(entry, active) {
-    if (entry.active === active) return
+  function transition(entry, active, recheck = false) {
+    if (entry.active === active && !recheck) return
     entry.active = active
-    entry.finalReads = active ? 0 : 2
+    entry.finalReads = active ? 0 : FINAL_DELAYS.length
     entry.generation++
     entry.due = time()
     entry.snapshot = null
@@ -61,7 +77,8 @@ export function startBackground(
       if (!refreshAll && !ids.has(ws.id)) continue
       const { agents } = await orca.host.call('agents.list', { workspaceId: ws.id }, { signal })
       signal.throwIfAborted()
-      const scope = scopeFrom({ workspaceId: ws.id }, [ws], agents)
+      const roster = projectAgents(ws.id, agents)
+      const scope = scopeFrom({ workspaceId: ws.id }, [ws], roster)
       const candidates = new Map(scope.candidates.filter(a => a.sessionId).map(a => [
         sessionKey({ ...scope, runtime, harness: a.harness }, a.sessionId), a
       ]))
@@ -69,12 +86,23 @@ export function startBackground(
       // transition briefly, even when a child still keeps the combined state "working".
       for (const agent of candidates.values()) {
         const event = events.get(eventKey(ws.id, agent.sessionId))
-        if (event && time() - event.at < 60_000) agent.state = event.state
+        if (event && time() - event.at < 60_000) {
+          const row = roster.find(a => a.sessionId === agent.sessionId && a.agent === agent.harness)
+          if (!event.started || !Number.isFinite(row?.stateStartedAt) || event.started >= row.stateStartedAt)
+            agent.state = event.state
+        }
       }
       for (const [key, entry] of entries) {
         if (entry.scope.workspaceId !== ws.id) continue
         if (!candidates.has(key)) entries.delete(key)
-        else if (candidates.get(key).state !== 'working') transition(entry, false)
+        else if (candidates.get(key).state !== 'working') {
+          const event = events.get(eventKey(ws.id, entry.id))
+          // Very short turns may have no observed working roster between
+          // two completions. Check a distinct terminal event exactly once.
+          const recheck = event && !event.handled && !entry.finalReads && event.state !== 'working'
+          if (event) event.handled = true
+          transition(entry, false, recheck)
+        }
       }
       for (const agent of candidates.values()) {
         const source = { workspaceId: ws.id, directory: scope.directory, harness: agent.harness, runtime }
@@ -86,7 +114,7 @@ export function startBackground(
           if (interrupted || event && !event.handled && event.state !== 'working') {
             if (event) event.handled = true
             entries.set(key, { scope: source, id: agent.sessionId,
-              generation: 0, at: 0, active: false, finalReads: 2, due: time() })
+              generation: 0, at: 0, active: false, finalReads: FINAL_DELAYS.length, due: time() })
           }
         }
       }
@@ -119,20 +147,28 @@ export function startBackground(
       const data = await read(entry.scope, entry.id, signal)
       signal.throwIfAborted()
       if (generation !== entry.generation || entry.at > started) return
-      if (!entry.active && data.running) return
-      entry.snapshot = data
-      entry.at = time()
       if (!entry.active) {
         const tail = data.rows.findLast(row => row.type === 'assistant')
-        if (entry.finalReads && (!tail?.ended || !tail?.usage)) return
+        if (data.running || !tail?.ended || !tail.usage) {
+          if (entry.finalReads) return
+          if (data.running || !tail?.ended) {
+            onUnavailable?.(entry.scope, entry.id, ticket)
+            return
+          }
+        }
         await checkpoints?.settle(entry.scope, entry.id, data, ticket, signal)
+        if (generation !== entry.generation || signal.aborted) return
         entry.finalReads = 0
       }
-      if (generation === entry.generation && !signal.aborted) onSample?.(entry.scope, entry.id, data, ticket)
+      entry.snapshot = data
+      entry.at = time()
+      onSample?.(entry.scope, entry.id, data, ticket, !entry.active)
     } catch {
-      /* Retry active reads at the background cadence; settlement retries are bounded. */
+      if (generation === entry.generation && !signal.aborted && !entry.finalReads)
+        onUnavailable?.(entry.scope, entry.id, ticket)
     } finally {
-      if (generation === entry.generation) entry.due = time() + (entry.active ? cadence(entry) : 1500)
+      if (generation === entry.generation)
+        entry.due = time() + (entry.active ? cadence(entry) : FINAL_DELAYS[FINAL_DELAYS.length - entry.finalReads] ?? 0)
     }
   }
   async function pump() {
@@ -175,6 +211,7 @@ export function startBackground(
   }
   schedule(time())
   return {
+    projectAgents,
     focus(scope, id) {
       const next = id && sessionKey(scope, id)
       if (next === focused) return
@@ -189,17 +226,34 @@ export function startBackground(
       if (ids.length && event.sessionId) {
         const state = event.mainAgent?.state ?? event.state
         const keys = ids.map(ws => eventKey(ws, event.sessionId))
-        const received = event.receivedAt ?? time()
-        if (keys.some(key => received < (events.get(key)?.received ?? -Infinity))) return
-        const change = { received, state, at: time() }
+        const received = Number.isFinite(event.receivedAt) ? event.receivedAt : time()
+        const stamp = event.mainAgent?.stateStartedAt ?? event.stateStartedAt
+        const started = Number.isFinite(stamp) && stamp > 0 ? stamp : undefined
+        if (!['working','done','waiting','blocked'].includes(state) ||
+            keys.some(key => {
+              const prior = events.get(key)
+              return prior && (received < prior.received || started < prior.started)
+            })) return
+        const change = { received, state, at: time(), started, handled: keys.some(key => {
+          const prior = events.get(key)
+          return prior?.handled && prior.state === state &&
+            (started ? prior.started === started : prior.received === received)
+        }) }
         for (const key of keys) {
           events.delete(key)
           events.set(key, change)
           if (events.size > 256) events.delete(events.keys().next().value)
         }
         for (const entry of entries.values()) {
-          if (state !== 'working' && ids.includes(entry.scope.workspaceId) && entry.id === event.sessionId)
-            transition(entry, false)
+          if (!ids.includes(entry.scope.workspaceId) || entry.id !== event.sessionId) continue
+          if (state !== 'working') transition(entry, false)
+          else if (!entry.active) {
+            // Cancel an in-flight settlement immediately. Let reconcile enforce the
+            // concurrency limit and mark the new turn pending before sampling it.
+            entry.generation++
+            entry.finalReads = 0
+            entry.snapshot = null
+          }
         }
       }
       if (ids.length) for (const ws of ids) pending.add(ws)
