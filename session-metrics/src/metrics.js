@@ -15,6 +15,7 @@ export function measurement(message) {
     ...(Number.isFinite(time.completed) && time.completed >= time.created && { completed: time.completed }),
     ended: time.completed != null || !!message.error || message.status === 'completed' || message.status === 'failed',
     failed: !!message.error || message.status === 'failed' || message.status === 'cancelled',
+    ...(['tool-calls', 'unknown'].includes(message.finish) && { intermediate: true }),
     terminal: !!message.error || (!!message.finish && !['tool-calls', 'unknown'].includes(message.finish)),
   }
 }
@@ -119,6 +120,21 @@ export function summarize(rows, { model = '', since = -Infinity, until = Infinit
   let generated = 0, elapsed = 0
   const recentRates = []
   const included = row => (!model || model === row.model) && row.created >= since && row.created < until
+  // Only whole, bounded turns qualify. Keep the last step as a temporary
+  // key so cumulative hits can be sampled in server order, including compaction.
+  const history = new Map()
+  const turn = recentTurn(rows, running, complete, steps => {
+    const end = steps.at(-1)
+    const at = end.completed ?? end.streamed
+    if (end.intermediate || !Number.isFinite(at) || at < end.created ||
+        !steps.every(s => s.ended && !s.failed && s.usage && included(s))) return
+    const timing = turnTiming(steps, generationRate(steps))
+    const read = steps.reduce((n,s) => n + s.usage.read, 0)
+    const input = steps.reduce((n,s) => n + s.usage.input + s.usage.read + s.usage.write, 0)
+    // Time, final request hit, cumulative hit, elapsed TPS, generation TPS, whole-turn hit.
+    history.set(end, [at, null, null, timing.turn ?? null, timing.generation ?? null, input ? read / input : null])
+    if (history.size > 32) history.delete(history.keys().next().value)
+  })
   for (const row of rows) {
     if (row.type !== 'assistant' && row.type !== 'compaction') continue
     models.add(row.model)
@@ -153,9 +169,14 @@ export function summarize(rows, { model = '', since = -Infinity, until = Infinit
       totals[field] += row.usage[field]
       if (row.type === 'compaction') compactionTokens += row.usage[field]
     }
+    const entry = history.get(row)
+    if (entry) {
+      entry[1] = lastHit ?? null
+      const input = totals.input + totals.read + totals.write
+      entry[2] = input ? totals.read / input : null
+    }
   }
   const inputTotal = totals.input + totals.read + totals.write
-  const turn = recentTurn(rows, running, complete)
   const settled = turn?.bounded && turn.steps.every(included) ? turn.steps : []
   const speed = settled.length ? generationRate(settled) : undefined
   let turnHit
@@ -168,6 +189,6 @@ export function summarize(rows, { model = '', since = -Infinity, until = Infinit
     totalInput: inputTotal, output: totals.output, reasoning: totals.reasoning }
   return { totals, usage, lastUsage: lastUsage ?? null, inputTotal, hit: inputTotal ? totals.read / inputTotal : undefined, missing, counted,
     compactionTokens, models: [...models].sort(), latestModel, speed, turnHit, previous: !!turn?.previous,
-    measuredAt, timing: turnTiming(settled, speed),
+    measuredAt, timing: turnTiming(settled, speed), history: [...history.values()].reverse(),
     lastHit, hitChange, ttft, average: elapsed ? generated * 1000 / elapsed : undefined, recentRates }
 }

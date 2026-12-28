@@ -81,3 +81,37 @@ test('TUI detail rows use same-model hit changes, weighted call speeds and repor
   assert.equal(summarize([a,step('empty',9000,100,[0,0,0,4,0])]).lastHit, undefined)
   assert.equal(summarize([]).average, undefined)
 })
+
+test('history separates the final request, token-weighted totals, generation and elapsed speed', () => {
+  const c = step('c',12000,1000,[0,100,0,20,10])
+  const rows = [prompt,a,b,idle,prompt,c,idle]
+  const history = summarize(rows).history
+  assert.deepEqual(history, [
+    [c.streamed,1,170/400,30000/1100,30,1],
+    [b.streamed,0,70/300,150000/(b.streamed-a.created),50,70/300]
+  ])
+  assert.deepEqual(summarize(rows,{complete:false}).history,[[c.streamed,1,170/400,30000/1100,30,1]])
+  assert.equal(summarize(rows,{model:'p/a'}).history.length,1)
+  assert.equal(summarize(rows,{since:1000}).history.length,1)
+  const live = {...c,ended:false,streamed:undefined}
+  assert.deepEqual(summarize([...rows,prompt,live],{running:true}).history,history)
+  for (const bad of [{failed:true},{intermediate:true},{ended:false},{usage:undefined}]) {
+    assert.deepEqual(summarize([...rows,prompt,{...c,...bad},idle]).history,history)
+  }
+})
+
+test('history retains true zeroes and nulls and caps completed turns in server order', () => {
+  const rows = Array.from({length:50},(_,i) => [
+    prompt, step('t'+i,1000*i,200,[10,0,0,1,0]),idle
+  ]).flat()
+  const h = summarize(rows).history
+  assert.equal(h.length,32)
+  assert.deepEqual(h[0],[49300,0,0,null,5,0])
+  assert.equal(h.at(-1)[0],18300)
+  const legacy = summarize([prompt,{...a,first:undefined},prompt,b]).history
+  assert.equal(legacy[1][4],null)
+  assert.equal(legacy[1][3],120000/2100)
+  assert.deepEqual(summarize([a,b],{complete:false}).history,[])
+  const compact={...b,type:'compaction'}
+  assert.equal(summarize([a,idle,compact,prompt,a,idle]).history[0][2],140/400)
+})

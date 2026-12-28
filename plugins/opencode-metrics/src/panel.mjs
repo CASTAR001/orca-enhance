@@ -162,7 +162,7 @@ function draw() {
     [live != null ? '生成中 TPS' : result.speed?.includesWait ? '步骤均速（含等待）' : result.previous ? '上轮生成 TPS' : '生成 TPS', speedText]]) {
     const item = el('div', label); item.append(el('strong', value)); numbers.append(item)
   }
-  nodes.push(numbers, ...contextPanel(state), usageTable(state), ...timingPanel(state, result))
+  nodes.push(numbers, ...historyPanel(state, historyOpen, null, narrowed), ...contextPanel(state), usageTable(state), ...timingPanel(state, result))
   if (!model && state.references?.length) nodes.push(definitions(state.references.map(r =>
     ['上次同模型 · ' + r.model, numeric(r.tps) + ' TPS' + (r.includesWait ? '（含等待）' : '')])))
   if (!state.archived) nodes.push(button('刷新当前会话', () => readSelected()))

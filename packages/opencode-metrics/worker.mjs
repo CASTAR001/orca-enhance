@@ -1948,6 +1948,7 @@ function measurement(message) {
     ...Number.isFinite(time.completed) && time.completed >= time.created && { completed: time.completed },
     ended: time.completed != null || !!message.error || message.status === "completed" || message.status === "failed",
     failed: !!message.error || message.status === "failed" || message.status === "cancelled",
+    ...["tool-calls", "unknown"].includes(message.finish) && { intermediate: true },
     terminal: !!message.error || !!message.finish && !["tool-calls", "unknown"].includes(message.finish)
   };
 }
@@ -2041,6 +2042,17 @@ function summarize(rows, { model = "", since = -Infinity, until = Infinity, runn
   let generated = 0, elapsed = 0;
   const recentRates = [];
   const included = (row) => (!model || model === row.model) && row.created >= since && row.created < until;
+  const history = /* @__PURE__ */ new Map();
+  const turn = recentTurn(rows, running, complete, (steps) => {
+    const end = steps.at(-1);
+    const at = end.completed ?? end.streamed;
+    if (end.intermediate || !Number.isFinite(at) || at < end.created || !steps.every((s) => s.ended && !s.failed && s.usage && included(s))) return;
+    const timing = turnTiming(steps, generationRate(steps));
+    const read = steps.reduce((n, s) => n + s.usage.read, 0);
+    const input = steps.reduce((n, s) => n + s.usage.input + s.usage.read + s.usage.write, 0);
+    history.set(end, [at, null, null, timing.turn ?? null, timing.generation ?? null, input ? read / input : null]);
+    if (history.size > 32) history.delete(history.keys().next().value);
+  });
   for (const row of rows) {
     if (row.type !== "assistant" && row.type !== "compaction") continue;
     models.add(row.model);
@@ -2075,9 +2087,14 @@ function summarize(rows, { model = "", since = -Infinity, until = Infinity, runn
       totals2[field] += row.usage[field];
       if (row.type === "compaction") compactionTokens += row.usage[field];
     }
+    const entry = history.get(row);
+    if (entry) {
+      entry[1] = lastHit ?? null;
+      const input = totals2.input + totals2.read + totals2.write;
+      entry[2] = input ? totals2.read / input : null;
+    }
   }
   const inputTotal = totals2.input + totals2.read + totals2.write;
-  const turn = recentTurn(rows, running, complete);
   const settled = turn?.bounded && turn.steps.every(included) ? turn.steps : [];
   const speed2 = settled.length ? generationRate(settled) : void 0;
   let turnHit;
@@ -2110,6 +2127,7 @@ function summarize(rows, { model = "", since = -Infinity, until = Infinity, runn
     previous: !!turn?.previous,
     measuredAt,
     timing: turnTiming(settled, speed2),
+    history: [...history.values()].reverse(),
     lastHit,
     hitChange,
     ttft,
@@ -2569,7 +2587,7 @@ function createCheckpoints(storage, { prefix, modelReferences: modelReferences2 
         committed.delete(identity);
         committed.set(identity, ticket);
         if (committed.size > 768) committed.delete(committed.keys().next().value);
-        if (!old?.pending && old?.fingerprint === fingerprint && old.summary?.usage && Object.hasOwn(old.summary, "lastUsage")) return;
+        if (!old?.pending && old?.fingerprint === fingerprint && old.summary?.usage && Object.hasOwn(old.summary, "lastUsage") && Array.isArray(old.summary.history)) return;
         if (!data.complete && old?.complete && old.tail === data.rows.at(-1)?.id && !old.rows && !old.pending) return;
         const rows = deflateRawSync(packed, { level: 1 }).toString("base64");
         const record = {
@@ -3012,7 +3030,7 @@ function startMetrics(orca, {
     const model = data.summary.models.includes(filter?.model) ? filter.model : "";
     const since = Number.isFinite(filter?.since) ? filter.since : -Infinity;
     let rows = existingRows;
-    const legacy = !Object.hasOwn(data.summary, "lastUsage");
+    const legacy = !Object.hasOwn(data.summary, "lastUsage") || !Array.isArray(data.summary.history);
     if ((legacy || model || Number.isFinite(since)) && data.persisted && !rows && data.canFilter) {
       rows = (await checkpoints.seed(source, data.session.id))?.rows;
     }

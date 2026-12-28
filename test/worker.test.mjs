@@ -641,3 +641,50 @@ test('old host resolves the latest completed chat and keeps the second click arm
     assert.equal(h.statuses.at(-1).text, '缓存 — · TPS —')
   } finally { dispose() }
 })
+
+test('OpenCode panel restores old checkpoints without a CLI read, isolates sessions and replaces undo history', async () => {
+  const saved = new Map()
+  let reads = 0
+  const turns = [30,90].flatMap((read,i) => [
+    {id:'u'+i,type:'user',time:{created:i*2000}},
+    {id:'a'+i,type:'assistant',finish:'stop',time:{created:i*2000+10,firstToken:i*2000+20,streamed:i*2000+520,completed:i*2000+1010},
+      tokens:{input:100-read,cache:{read,write:0},output:15,reasoning:5}},
+    {id:'i'+i,type:'idle',time:{created:i*2000+1100}}
+  ])
+  let current = turns
+  function open() {
+    const h = harness(saved)
+    h.state.context.activeAgent = null
+    const sample = (localOnly = false) => request(h,'sample',{localOnly, pin:false,
+      choice:{workspaceId:'w',agentId:h.state.agents[0].sessionId}})
+    const dispose = startMetrics(h.orca,{locate:async()=>'test',clientFactory:()=>async(_,path)=>{
+      reads++
+      if (path.endsWith('/message')) return {data:[...current].reverse(),cursor:{next:null}}
+      return info
+    }})
+    return {h,dispose,sample}
+  }
+  const one = open()
+  const expected = [[3010,.9,.6,20,40,.9],[1010,.3,.3,20,40,.3]]
+  try { assert.deepEqual((await one.sample()).summary.history,expected) }
+  finally { one.dispose() }
+  const key = [...saved.keys()].find(k=>k.startsWith('opencode.usage.v1.'))
+  const records = JSON.parse(saved.get(key))
+  delete records[0].summary.history
+  saved.set(key,JSON.stringify(records))
+  const two = open()
+  const count = reads
+  try {
+    const local = await two.sample(true)
+    assert.equal(local.persisted,true)
+    assert.deepEqual(local.summary.history,expected)
+    assert.equal(reads,count)
+    current = [...turns,{id:'u3',type:'user',time:{created:4500}}]
+    assert.deepEqual((await two.sample()).summary.history,expected)
+    current = turns.slice(0,3)
+    assert.deepEqual((await two.sample()).summary.history,expected.slice(1))
+    two.h.state.agents = [{agent:'opencode2',sessionId:'other',title:'OpenCode'}]
+    two.h.events.get('workspace.changed')({})
+    assert.equal((await two.sample(true)).summary,undefined)
+  } finally { two.dispose() }
+})

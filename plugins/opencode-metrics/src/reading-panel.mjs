@@ -62,17 +62,20 @@ export function diagnosticPanel(state, open) {
   return details
 }
 
-export function historyPanel(state, open, loadOlder) {
-  const rows = state.history || []
-  if (state.external !== 'Codex' || (!rows.length && !state.moreHistory)) return []
+export function historyPanel(state, open, loadOlder, narrowed = false) {
+  const opencode = !state.external
+  const result = state.filtered || state.summary
+  const rows = (opencode ? result.history : state.history) || []
+  const partial = opencode && (!state.complete || result.missing)
+  if ((!opencode && state.external !== 'Codex') || (!rows.length && !state.moreHistory)) return []
   const section = el('section', null, 'turn-history')
-  section.append(el('h2', '已完成回合'))
+  section.append(el('h2', narrowed ? '筛选内的完整回合' : '已完成回合'))
   function table(entries) {
     const table = el('table')
     const header = table.createTHead().insertRow()
-    for (const label of ['结束时间', '末次', '累计', '≈ TPS']) header.append(el('th', label))
+    for (const label of ['结束时间', '末次', partial ? '已读' : '累计', '≈ TPS']) header.append(el('th', label))
     const body = table.createTBody()
-    for (const [at, hit, total, tps] of entries) {
+    for (const [at, hit, total, tps, generation, turnHit] of entries) {
       const row = body.insertRow()
       const time = new Date(at)
       const pad = n => String(n).padStart(2, '0')
@@ -81,11 +84,17 @@ export function historyPanel(state, open, loadOlder) {
       date.title = time.toLocaleString()
       date.append(el('br'), pad(time.getHours()) + ':' + pad(time.getMinutes()))
       row.append(date, el('td', percent(hit)), el('td', percent(total)), el('td', numeric(tps)))
+      if (opencode) {
+        const extra = body.insertRow().insertCell()
+        extra.colSpan = 4
+        extra.textContent = '整轮命中 ' + percent(turnHit) + ' · 生成 ' + numeric(generation) + ' TPS'
+      }
     }
     return table
   }
   if (rows.length) {
-    section.append(table(rows.slice(0, 1)), el('small', '末次为最后一次请求命中率，累计截至该轮。平均 TPS 含等待。'))
+    const total = partial ? '已读只统计已取得的用量' : '累计截至该轮'
+    section.append(table(rows.slice(0, 1)), el('small', '末次为最后一次请求命中率，' + total + '。平均 TPS 含等待。'))
   }
   if (rows.length > 1 || state.moreHistory) {
     const details = el('details')

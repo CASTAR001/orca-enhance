@@ -166,3 +166,25 @@ test('a pre-upgrade summary hides the old last-call denominator until a live rea
     uncachedInput:30, cacheRead:50, cacheWrite:20, totalInput:100, output:10, reasoning:5
   })
 })
+
+test('settlement upgrades legacy snapshots once, retaining compact history after detail eviction', async () => {
+  const storage = memory()
+  const data = sample([msg(1),{ id:'end',type:'idle',time:{created:1980} },msg(2)],100)
+  const old = createCheckpoints(storage)
+  await old.settle(scope,'s',data,old.begin())
+  const [key,value] = [...storage.map][0]
+  const records = JSON.parse(value)
+  delete records[0].summary.history
+  storage.map.set(key,JSON.stringify(records))
+  const upgraded = createCheckpoints(storage)
+  await upgraded.settle(scope,'s',data,upgraded.begin())
+  await upgraded.settle(scope,'s',data,upgraded.begin())
+  assert.equal(storage.writes.length,2)
+  const saved = JSON.parse(storage.map.get(key))
+  delete saved[0].rows
+  storage.map.set(key,JSON.stringify(saved))
+  const migrated = await createCheckpoints(storage).lookup(scope,'s')
+  assert.equal(migrated.summary.history.length,2)
+  assert.deepEqual(migrated.summary.history[0],[2520,.5,.5,15000/520,30,.5])
+  assert.ok(!storage.map.get(key).includes('SECRET-SAMPLE'))
+})

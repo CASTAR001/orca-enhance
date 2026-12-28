@@ -97,7 +97,7 @@ export function startMetrics(orca, { clientFactory = createClient, locate = exec
     const model = data.summary.models.includes(filter?.model) ? filter.model : ''
     const since = Number.isFinite(filter?.since) ? filter.since : -Infinity
     let rows = existingRows
-    const legacy = !Object.hasOwn(data.summary, 'lastUsage')
+    const legacy = !Object.hasOwn(data.summary, 'lastUsage') || !Array.isArray(data.summary.history)
     if ((legacy || model || Number.isFinite(since)) && data.persisted && !rows && data.canFilter) {
       rows = (await checkpoints.seed(source, data.session.id))?.rows
     }

@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | Markdown 增强阅读 · [普通版](packages/markdown-reader/) / [自动配图版](packages/markdown-reader-local/) | 0.2.5 | 在 Markdown 文件工具栏选「文件增强阅读」。支持内嵌图片、本地配图、表格列宽调整、中英文字体、代码块和 Diff。 |
 | [Word A4 分页](packages/word-a4/) | 0.1.0 | 打开 DOCX，以 A4 纸张预览纵向和横向页面。可选适合宽度或 100% 显示。 |
-| [会话缓存与速度](packages/opencode-metrics/) | 0.9.1 | 需要 Orca 1.4.300 或更新版本。左侧底栏显示缓存命中率和近似 TPS，单击刷新，3 秒内再点打开右栏并重新读取，对照最近和累计的输入、缓存命中与输出 Token。 |
+| [会话缓存与速度](packages/opencode-metrics/) | 0.9.2 | 需要 Orca 1.4.300 或更新版本。左侧底栏显示缓存命中率和近似 TPS，单击刷新，3 秒内再点打开右栏并重新读取，对照最近和累计的输入、缓存命中与输出 Token。 |
 
 需要跨对话的私有检查点、文件夹协作或任务交接，可以单独使用 [Orca Loop](https://github.com/CASTAR001/orca-loop)。上面三个插件均可独立使用。
 
@@ -52,7 +52,7 @@ orca plugin install ./packages/opencode-metrics --environment local
 
 - Markdown 视图仅用于文件预览，表格宽度在当前视图中生效。不会修改 Markdown 文件或聊天消息。支持 PNG、JPEG、GIF、WebP 和 AVIF。两版都将外部图片显示为链接，点击后才打开。含空格的本地路径建议使用 `![示意图](<assets/示意 图.png>)`。
 - Word 插件在内存副本上改用 A4 尺寸。字体、复杂浮动对象或 Word 专用功能可能影响分页，打印前请核对原文档。
-- 多条会话同时空闲时，底栏可能显示最近活跃的一条。在右栏固定对话可明确选择目标。Codex 的「已完成回合」单独显示上一轮的末次请求命中率、当时累计命中率和含等待的平均 TPS。展开可查看更早记录，最多 32 轮。若显示「补读更早回合」，点击可再读一段。回退时会尝试恢复保留轮次的指标。记录不全时右栏显示「已读小计」，横线表示没有可核实的计数。不同客户端对 TPS 的估算口径有差异。
+- 多条会话同时空闲时，底栏可能显示最近活跃的一条。在右栏固定对话可明确选择目标。OpenCode 和 Codex 的「已完成回合」单独显示上一轮的末次请求命中率、当时累计命中率和含等待的平均 TPS。展开可查看更早记录，最多 32 轮。OpenCode 还展示整轮加权命中率和生成 TPS，部分记录可点「读取更多历史」。Codex 可点「补读更早回合」。Codex 回退时会尝试恢复保留轮次的指标。记录不全时右栏显示「已读小计」，横线表示没有可核实的计数。不同客户端对 TPS 的估算口径有差异。
 
 ## English
 
@@ -60,7 +60,7 @@ orca plugin install ./packages/opencode-metrics --environment local
 
 Choose one Markdown 0.2.5 build. Both use the same plugin ID. The sandboxed `markdown-reader` supports manual selection of local images. The optional `markdown-reader-local` runs a trusted Node.js worker with your OS account's access to locate saved documents and load relative images. Both display embedded images and leave external images as links.
 
-The Markdown reader provides resizable columns, font controls and code previews. Word A4 previews a copy of DOCX files. Metrics 0.9.1 requires Orca 1.4.300 or newer. The left status bar shows cache hit rate and estimated speed. Click once to refresh and again within three seconds to compare recent and cumulative input, cached and output tokens in the sidebar. For Codex, the sidebar also shows up to 32 completed turns with the final request hit rate, cumulative hit rate and approximate TPS including waits. The worker uses local agent records. It runs with your user account's access. Review [data access](docs/privacy.md#english) before approving. For cross-session checkpoints and handoffs, see [Orca Loop](https://github.com/CASTAR001/orca-loop).
+The Markdown reader provides resizable columns, font controls and code previews. Word A4 previews a copy of DOCX files. Metrics 0.9.2 requires Orca 1.4.300 or newer. The left status bar shows cache hit rate and estimated speed. Click once to refresh and again within three seconds to compare recent and cumulative input, cached and output tokens in the sidebar. For OpenCode and Codex, the sidebar also shows up to 32 completed turns with the final request hit rate, cumulative hit rate and approximate TPS including waits. OpenCode also shows the token-weighted hit rate for each turn and the generation rate when available. The worker uses local agent records. It runs with your user account's access. Review [data access](docs/privacy.md#english) before approving. For cross-session checkpoints and handoffs, see [Orca Loop](https://github.com/CASTAR001/orca-loop).
 
 展开右栏「指标状态」可核对会话匹配、来源、采样时间和数据完整性。Codex 有可靠记录时显示上下文占用和首字延迟。只有分别取得对应时段，才会同时列出生成速度和含等待的回合均速。
 

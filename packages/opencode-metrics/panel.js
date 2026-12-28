@@ -152,17 +152,20 @@ function diagnosticPanel(state, open) {
   details.append(element("summary", "\u6307\u6807\u72B6\u6001"), definitions(rows));
   return details;
 }
-function historyPanel(state, open, loadOlder) {
-  const rows = state.history || [];
-  if (state.external !== "Codex" || !rows.length && !state.moreHistory) return [];
+function historyPanel(state, open, loadOlder, narrowed = false) {
+  const opencode = !state.external;
+  const result = state.filtered || state.summary;
+  const rows = (opencode ? result.history : state.history) || [];
+  const partial = opencode && (!state.complete || result.missing);
+  if (!opencode && state.external !== "Codex" || !rows.length && !state.moreHistory) return [];
   const section = element("section", null, "turn-history");
-  section.append(element("h2", "\u5DF2\u5B8C\u6210\u56DE\u5408"));
+  section.append(element("h2", narrowed ? "\u7B5B\u9009\u5185\u7684\u5B8C\u6574\u56DE\u5408" : "\u5DF2\u5B8C\u6210\u56DE\u5408"));
   function table(entries) {
     const table2 = element("table");
     const header = table2.createTHead().insertRow();
-    for (const label of ["\u7ED3\u675F\u65F6\u95F4", "\u672B\u6B21", "\u7D2F\u8BA1", "\u2248 TPS"]) header.append(element("th", label));
+    for (const label of ["\u7ED3\u675F\u65F6\u95F4", "\u672B\u6B21", partial ? "\u5DF2\u8BFB" : "\u7D2F\u8BA1", "\u2248 TPS"]) header.append(element("th", label));
     const body = table2.createTBody();
-    for (const [at, hit, total, tps] of entries) {
+    for (const [at, hit, total, tps, generation, turnHit] of entries) {
       const row = body.insertRow();
       const time = new Date(at);
       const pad = (n) => String(n).padStart(2, "0");
@@ -171,11 +174,17 @@ function historyPanel(state, open, loadOlder) {
       date.title = time.toLocaleString();
       date.append(element("br"), pad(time.getHours()) + ":" + pad(time.getMinutes()));
       row.append(date, element("td", percent(hit)), element("td", percent(total)), element("td", numeric(tps)));
+      if (opencode) {
+        const extra = body.insertRow().insertCell();
+        extra.colSpan = 4;
+        extra.textContent = "\u6574\u8F6E\u547D\u4E2D " + percent(turnHit) + " \xB7 \u751F\u6210 " + numeric(generation) + " TPS";
+      }
     }
     return table2;
   }
   if (rows.length) {
-    section.append(table(rows.slice(0, 1)), element("small", "\u672B\u6B21\u4E3A\u6700\u540E\u4E00\u6B21\u8BF7\u6C42\u547D\u4E2D\u7387\uFF0C\u7D2F\u8BA1\u622A\u81F3\u8BE5\u8F6E\u3002\u5E73\u5747 TPS \u542B\u7B49\u5F85\u3002"));
+    const total = partial ? "\u5DF2\u8BFB\u53EA\u7EDF\u8BA1\u5DF2\u53D6\u5F97\u7684\u7528\u91CF" : "\u7D2F\u8BA1\u622A\u81F3\u8BE5\u8F6E";
+    section.append(table(rows.slice(0, 1)), element("small", "\u672B\u6B21\u4E3A\u6700\u540E\u4E00\u6B21\u8BF7\u6C42\u547D\u4E2D\u7387\uFF0C" + total + "\u3002\u5E73\u5747 TPS \u542B\u7B49\u5F85\u3002"));
   }
   if (rows.length > 1 || state.moreHistory) {
     const details = element("details");
@@ -416,7 +425,7 @@ function draw() {
     item.append(element("strong", value));
     numbers.append(item);
   }
-  nodes.push(numbers, ...contextPanel(state), usageTable(state), ...timingPanel(state, result));
+  nodes.push(numbers, ...historyPanel(state, historyOpen, null, narrowed), ...contextPanel(state), usageTable(state), ...timingPanel(state, result));
   if (!model && state.references?.length) nodes.push(definitions(state.references.map((r) => ["\u4E0A\u6B21\u540C\u6A21\u578B \xB7 " + r.model, numeric(r.tps) + " TPS" + (r.includesWait ? "\uFF08\u542B\u7B49\u5F85\uFF09" : "")])));
   if (!state.archived) nodes.push(button("\u5237\u65B0\u5F53\u524D\u4F1A\u8BDD", () => readSelected()));
   if (!state.complete) {
