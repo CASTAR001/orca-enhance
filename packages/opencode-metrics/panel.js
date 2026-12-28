@@ -152,6 +152,42 @@ function diagnosticPanel(state, open) {
   details.append(element("summary", "\u6307\u6807\u72B6\u6001"), definitions(rows));
   return details;
 }
+function historyPanel(state, open, loadOlder) {
+  const rows = state.history || [];
+  if (state.external !== "Codex" || !rows.length && !state.moreHistory) return [];
+  const section = element("section", null, "turn-history");
+  section.append(element("h2", "\u5DF2\u5B8C\u6210\u56DE\u5408"));
+  function table(entries) {
+    const table2 = element("table");
+    const header = table2.createTHead().insertRow();
+    for (const label of ["\u7ED3\u675F\u65F6\u95F4", "\u672B\u6B21", "\u7D2F\u8BA1", "\u2248 TPS"]) header.append(element("th", label));
+    const body = table2.createTBody();
+    for (const [at, hit, total, tps] of entries) {
+      const row = body.insertRow();
+      const time = new Date(at);
+      const pad = (n) => String(n).padStart(2, "0");
+      const date = element("th", pad(time.getMonth() + 1) + "-" + pad(time.getDate()));
+      date.scope = "row";
+      date.title = time.toLocaleString();
+      date.append(element("br"), pad(time.getHours()) + ":" + pad(time.getMinutes()));
+      row.append(date, element("td", percent(hit)), element("td", percent(total)), element("td", numeric(tps)));
+    }
+    return table2;
+  }
+  if (rows.length) {
+    section.append(table(rows.slice(0, 1)), element("small", "\u672B\u6B21\u4E3A\u6700\u540E\u4E00\u6B21\u8BF7\u6C42\u547D\u4E2D\u7387\uFF0C\u7D2F\u8BA1\u622A\u81F3\u8BE5\u8F6E\u3002\u5E73\u5747 TPS \u542B\u7B49\u5F85\u3002"));
+  }
+  if (rows.length > 1 || state.moreHistory) {
+    const details = element("details");
+    details.open = open;
+    details.append(element("summary", rows.length > 1 ? "\u66F4\u65E9\u7684 " + (rows.length - 1) + " \u8F6E" : "\u67E5\u627E\u66F4\u65E9\u56DE\u5408"));
+    if (rows.length > 1) details.append(table(rows.slice(1)));
+    if (state.moreHistory) details.append(button("\u8865\u8BFB\u66F4\u65E9\u56DE\u5408", loadOlder));
+    details.append(element("small", "\u6700\u591A\u4FDD\u7559 32 \u8F6E\u3002\u53EA\u5217\u80FD\u6838\u5B9E\u7684\u56DE\u5408\uFF0C\u8BB0\u5F55\u53EF\u80FD\u4E0D\u8FDE\u7EED\u3002"));
+    section.append(details);
+  }
+  return [section];
+}
 
 // plugins/opencode-metrics/src/panel.mjs
 var main = document.getElementById("main");
@@ -163,6 +199,7 @@ var since = -Infinity;
 var signature = "";
 var archive;
 var statusOpen = false;
+var historyOpen = false;
 var models = choices("\u6A21\u578B", [{ id: "", title: "\u5168\u90E8\u6A21\u578B" }], "", (value) => {
   model = value;
   void applyFilter();
@@ -239,6 +276,7 @@ function usageTable(state) {
 }
 function draw() {
   const state = latest || {};
+  historyOpen = main.querySelector(".turn-history details")?.open ?? historyOpen;
   statusOpen = main.querySelector(".metrics-health")?.open ?? statusOpen;
   const nextSignature = JSON.stringify([state.scope?.workspaceId, state.scope?.candidates, state.agentId, state.sessions, state.archives, state.scope?.mode, state.scope?.origin, state.scope?.recent, state.session?.id, archive]);
   if (nextSignature !== signature) {
@@ -307,7 +345,8 @@ function draw() {
   if (state.external) {
     const nodes2 = [element("p", state.external + " \xB7 " + state.session.title, "quiet source")];
     if (state.warning) nodes2.push(element("p", state.warning, "bubble"));
-    if (state.note) nodes2.push(element("p", state.note));
+    const history = historyPanel(state, historyOpen, () => readSelected(true));
+    if (state.note) nodes2.push(element("p", state.note), ...history);
     else {
       const numbers2 = element("div", null, "numbers");
       for (const [label, value] of [
@@ -319,7 +358,7 @@ function draw() {
         item.append(element("strong", value));
         numbers2.append(item);
       }
-      nodes2.push(numbers2, ...contextPanel(state), usageTable(state), ...timingPanel(state));
+      nodes2.push(numbers2, ...history, ...contextPanel(state), usageTable(state), ...timingPanel(state));
       if (state.hitNote) nodes2.push(element("small", "* " + state.hitNote));
       if (state.speedAt != null) nodes2.push(element("small", "\u901F\u5EA6\u6D4B\u91CF\u4E8E " + new Date(state.speedAt).toLocaleString()));
     }

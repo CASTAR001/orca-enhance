@@ -9,7 +9,7 @@
 | `packages/markdown-reader` | `fb2e57d294b4d11cdf84972ed5fda79587ea65c5428374fb7327d02efb3c8ad3` |
 | `packages/markdown-reader-local` | `8a06489d295d30479d4d461cb26e4a22690e63acb0e3263577d711889bed7da2` |
 | `packages/word-a4` | `cf2e104917a4ba09aa8d9e41da9b88baeb97023fe49b901f380b89992feb8d7b` |
-| `packages/opencode-metrics` | `6af1d95e82772627934184975587560dc8faa9fc0bc4c7e8aca1e65f062a7fac` |
+| `packages/opencode-metrics` | `efd08b15a2d17abce3570c9837f55283de079ca4107a7416fe6442d13b21647e` |
 
 ## 从源码复现
 
@@ -38,3 +38,4 @@ orca plugin inspect ./packages/markdown-reader
 - 旧版回归记录（指标 0.7.5）中，Codex CLI 0.177.1 使用本地模拟回复，接入 Orca 的插件宿主，模拟工作区、名册和存储。两轮命中率依次为 80% 与 40%，撤回第二轮后恢复第一轮的 80% 和同一 TPS。继续回复、再次撤回、全部撤回、重启续聊和同目录另一对话均已复核。
 - 会话指标 0.9.0 在 macOS、Orca 1.4.323、Node.js 26.13.0 下重新构建，119 项测试全部通过。四个安装包均通过官方 CLI 检查和 29 项文件校验。覆盖两种运行时的 CLI 路径、会话切换、回退和延迟结算。要求 Orca 1.4.300 及以上，OpenCode 需要支持本机 `--standalone api`。Codex 和原生 Antigravity 的本地读数依赖相应的存储格式。TPS 带有估算误差，部分口径含等待与工具执行时间。
 - 本次公开包检查未覆盖 Windows 真机、完整桌面交互或真实云端账户。HTML 阅读器的实际排版需另做视觉验收，CLI 静态检查不能替代。浏览器复核入口见 [Markdown](../plugins/markdown-reader/scripts/check-canvas.mjs) 和 [Word A4](../plugins/word-a4/test-layout.mjs)。
+- 会话指标 0.9.1 在 macOS、Orca 1.4.323、Node.js 26.13.0 下离线重建。123 项测试全部通过，无跳过。新增历史读回、旧快照恢复、跨段补读与容量限制用例。四个包通过官方 CLI 校验，29 份文件摘要一致。其余三个包的内容指纹不变。未在 Windows 真机复测。

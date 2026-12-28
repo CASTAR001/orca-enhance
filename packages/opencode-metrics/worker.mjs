@@ -174,6 +174,11 @@ var validCounts = (row) => row && integer(row.input) && row.input > 0 && integer
 var fields = (value, keys2) => value && Object.keys(value).every((k) => keys2.includes(k));
 var counts = (row) => validCounts(row) && fields(row, ["input", "cached", "output"]);
 var ratio = (row) => row ? row.cached / row.input : null;
+var historyLimit = 32;
+var hit = (n) => Number.isFinite(n) && n >= 0 && n <= 1;
+function validHistory(rows, record, cursor) {
+  return integer(cursor) && cursor <= record.offset && Array.isArray(rows) && rows.length > 0 && rows.length <= historyLimit && rows[0]?.[0] === record.at && rows.every((row, i) => Array.isArray(row) && row.length === 4 && integer(row[0]) && row[0] > 0 && (!i || row[0] < rows[i - 1][0]) && hit(row[1]) && (row[2] === null || hit(row[2])) && (row[3] === null || Number.isFinite(row[3]) && row[3] > 0));
+}
 function valid(record) {
   if (!fields(record, ["offset", "boundary", "at", "usage", "finished", "total", "context", "size", "mtime"])) return false;
   const { offset, boundary, at, usage, finished, total, context, size, mtime } = record;
@@ -194,8 +199,9 @@ function createCodexSnapshots(storage) {
     const rows = JSON.parse(raw);
     if (!Array.isArray(rows)) throw Error("invalid snapshot");
     for (const row of rows.slice(-maximum)) {
-      if (Array.isArray(row) && typeof row[0] === "string" && /^[a-f0-9]{64}$/.test(row[0]) && valid(row[1]))
-        entries.set(row[0], row[1]);
+      if (!Array.isArray(row) || typeof row[0] !== "string" || !/^[a-f0-9]{64}$/.test(row[0]) || !valid(row[1])) continue;
+      const [, record, history, cursor] = row;
+      entries.set(row[0], validHistory(history, record, cursor) ? [record, history, cursor] : [record]);
     }
   }).catch(() => {
     failed = true;
@@ -204,7 +210,7 @@ function createCodexSnapshots(storage) {
     while (dirty) {
       dirty = false;
       try {
-        await storage.set(key, JSON.stringify([...entries]));
+        await storage.set(key, JSON.stringify(Array.from(entries, ([id, data]) => [id, ...data])));
         failed = false;
       } catch {
         failed = true;
@@ -217,13 +223,13 @@ function createCodexSnapshots(storage) {
     failed: () => failed,
     settled: () => writing,
     get: (id) => entries.get(id),
-    save(id, checkpoint, stat) {
+    save(id, checkpoint, stat, history, cursor) {
       const record = { ...checkpoint, size: stat.size, mtime: stat.mtimeMs };
-      if (!loaded || !valid(record)) return;
-      const old = entries.get(id);
-      if (old?.at === record.at && old.boundary === record.boundary && old.offset === record.offset && JSON.stringify(old.usage) === JSON.stringify(record.usage) && JSON.stringify(old.finished) === JSON.stringify(record.finished) && JSON.stringify(old.context) === JSON.stringify(record.context)) return;
+      if (!loaded || !valid(record) || !validHistory(history, record, cursor)) return;
+      const [old, rows, position] = entries.get(id) || [];
+      if (old?.at === record.at && old.boundary === record.boundary && old.offset === record.offset && cursor === position && JSON.stringify(rows) === JSON.stringify(history) && JSON.stringify(old.usage) === JSON.stringify(record.usage) && JSON.stringify(old.finished) === JSON.stringify(record.finished) && JSON.stringify(old.context) === JSON.stringify(record.context)) return;
       entries.delete(id);
-      entries.set(id, record);
+      entries.set(id, [record, history, cursor]);
       if (entries.size > maximum) entries.delete(entries.keys().next().value);
       dirty = true;
       writing ??= Promise.resolve().then(flush);
@@ -276,20 +282,21 @@ function applyUsage(state, info, at) {
   const prior = state.usage;
   const unchanged = prior?.total && prior.total.input === total?.input_tokens && prior.total.cached === total.cached_input_tokens && prior.total.output === total.output_tokens && prior.current.input === last?.input_tokens && prior.current.cached === last.cached_input_tokens && prior.current.output === last.output_tokens;
   state.context = Number.isSafeInteger(used) && used >= 0 && Number.isSafeInteger(limit2) && limit2 > 0 ? { used, limit: limit2, at: unchanged && state.context?.used === used && state.context.limit === limit2 ? state.context.at : at } : void 0;
-  const hit = fraction(last);
-  if (hit !== null && !unchanged) {
+  const hit2 = fraction(last);
+  if (hit2 !== null && !unchanged) {
     const counts2 = (usage) => ({
       input: usage.input_tokens,
       cached: usage.cached_input_tokens,
       output: Number.isSafeInteger(usage.output_tokens) && usage.output_tokens >= 0 ? usage.output_tokens : null
     });
     state.usage = {
-      lastRequestHit: hit,
+      lastRequestHit: hit2,
       sessionHit: fraction(total),
       observedAt: at,
       current: counts2(last),
       total: fraction(total) === null ? null : counts2(total)
     };
+    if (state.turn) state.turn.usage = state.usage;
   }
   const output = total?.output_tokens, step = last?.output_tokens;
   if (!Number.isSafeInteger(output) || !Number.isSafeInteger(step) || step < 0 || step > output) return;
@@ -308,6 +315,11 @@ function applyUsage(state, info, at) {
   }
   state.total = output;
   state.intervalAt = at;
+}
+function mergeRows(newer = [], older = []) {
+  const rows = /* @__PURE__ */ new Map();
+  for (const row of [...older, ...newer]) rows.set(row[0], row);
+  return [...rows.values()].sort((a, b) => b[0] - a[0]).slice(0, historyLimit);
 }
 function readEvents(buf, start, state) {
   let pos = start === 0 ? 0 : buf.indexOf(10) + 1;
@@ -336,6 +348,7 @@ function readEvents(buf, start, state) {
     const identity = header.split(',"last_agent_message":', 1)[0];
     const id = /"turn_id"\s*:\s*"([\w-]+)"/.exec(identity)?.[1];
     if (kind === "task_started") {
+      state.oldest ??= start + pos;
       state.turn = id ? { id, start: at, base: state.total } : void 0;
     } else {
       if (kind === "task_complete" && id && state.turn?.id === id) {
@@ -343,22 +356,27 @@ function readEvents(buf, start, state) {
         const duration = /,"duration_ms":(\d+)(?:,"time_to_first_token_ms":(\d+|null))?\}\}\s*$/.exec(suffix);
         const ms = duration ? Number(duration[1]) : at - state.turn.start;
         const measured = speed(state.turn.output, ms, at, "turn-average");
+        const usage = state.turn.usage;
+        if (usage) {
+          state.history = mergeRows([[at, usage.lastRequestHit, usage.sessionHit, measured?.tps ?? null]], state.history);
+        }
         if (measured) {
           const first = Number(duration?.[2]);
           if (Number.isSafeInteger(first) && first >= 0 && first <= ms) measured.ttft = first;
           state.finished = measured;
-          if (state.usage) state.checkpoint = {
+          if (usage) state.checkpoint = {
             offset: start + pos,
             boundary: start + end + 1,
             at,
-            usage: state.usage,
+            usage,
             context: state.context,
             finished: measured,
             total: state.total
           };
         }
-      } else if (kind === "task_complete" && state.live?.tpsBasis === "request-interval") {
-        state.finished = state.live;
+      } else if (kind === "task_complete") {
+        if (state.oldest == null) state.splitEnd ??= start + end + 1;
+        if (state.live?.tpsBasis === "request-interval") state.finished = state.live;
       }
       state.turn = void 0;
     }
@@ -397,8 +415,8 @@ function retainedState(base, home, id, directory) {
         const { state, length, ordinal, limited } = recent(fd, base.offset, 0, {}, remaining);
         remaining -= length;
         if (ordinal !== base.ordinal - 1) return limited ? { state: { limited } } : void 0;
-        const { usage, finished, total, context } = state;
-        if (usage || finished || limited) return { state: { usage, finished, total, context, limited } };
+        const { usage, finished, total, context, history } = state;
+        if (usage || finished || limited) return { state: { usage, finished, total, context, history, limited } };
         return { base: historyBase(fd, base.offset) };
       });
       if (segment) break;
@@ -435,8 +453,10 @@ function recent(fd, size, boundary, seed, retainedBudget) {
       }
       if (!contiguous && !state.usage && seed.usage) state.usage = seed.usage;
       if (!contiguous && !state.finished && seed.finished) state.finished = seed.finished;
+      if (!contiguous && seed.history) state.history = mergeRows(state.history, seed.history);
       return {
         state,
+        start,
         ordinal,
         length: buf.length,
         boundary: last >= 0 ? start + last + 1 : contiguous ? boundary : size,
@@ -447,26 +467,58 @@ function recent(fd, size, boundary, seed, retainedBudget) {
     span *= 2;
   }
 }
-function readCurrent(fd, stat, path, id, directory, home, head, snapshots2) {
+function previousPage(state, start, end) {
+  if (!start) return 0;
+  return state.splitEnd < end ? state.splitEnd : state.oldest ?? start;
+}
+function earlier(fd, end, budget, state) {
+  const start = Math.max(0, end - budget);
+  const page = {}, buf = bytes(fd, start, end - start);
+  if (buf.length !== end - start) throw Error("rollout changed");
+  readEvents(buf, start, page);
+  if (!state.history?.length && page.checkpoint) state.recovered = page.checkpoint;
+  state.history = mergeRows(state.history, page.history);
+  return previousPage(page, start, end);
+}
+function readCurrent(fd, stat, path, id, directory, home, head, snapshots2, older) {
   if (head.legacyOnly && /"ordinal"\s*:/.test(bytes(fd, 0, 128).toString("utf8").split("\n", 1)[0]))
     return { unavailable: true };
   const key2 = JSON.stringify([path, directory]);
   const prev = cache.get(key2);
   const same = prev && prev.dev === stat.dev && prev.ino === stat.ino && prev.birth === stat.birthtimeMs;
   const warm = same && (!snapshots2 || prev.snapshots === snapshots2);
-  if (warm && prev.size === stat.size && prev.mtime === stat.mtimeMs) return prev.receipt;
-  const append = warm && stat.size > prev.size;
+  const unchanged = warm && prev.size === stat.size && prev.mtime === stat.mtimeMs;
+  if (unchanged && !(older && prev.receipt.moreHistory)) return prev.receipt;
+  const append = unchanged || warm && stat.size > prev.size;
   if (!append && !ownsSession(fd, id, directory)) return;
   const diskKey = snapshots2 && snapshotKey(path, directory, stat);
-  const saved = !append && snapshots2 && verifiedSnapshot(fd, stat, snapshots2.get(diskKey));
-  let seed = {};
+  const stored = !append && snapshots2 && snapshots2.get(diskKey);
+  const saved = stored && verifiedSnapshot(fd, stat, stored[0]);
+  let seed = {}, cursor;
   if (append) seed = prev.state;
-  else if (saved) seed = { usage: saved.usage, finished: saved.finished, total: saved.total, context: saved.context };
-  else if (head.revertedAt) seed = retainedState(historyBase(fd, stat.size), home, id, directory);
-  const { state, boundary, limited } = recent(fd, stat.size, append ? prev.boundary : saved?.boundary || 0, seed);
+  else if (saved) {
+    seed = { usage: saved.usage, finished: saved.finished, total: saved.total, context: saved.context, history: stored[1] };
+    cursor = stored[2];
+    if (!seed.history) {
+      seed.history = [[saved.at, saved.usage.lastRequestHit, saved.usage.sessionHit, saved.finished.tps]];
+      cursor = earlier(fd, saved.boundary, tailLimit, seed);
+    }
+  } else if (head.revertedAt) seed = retainedState(historyBase(fd, stat.size), home, id, directory);
+  const from = append ? prev.boundary : saved?.boundary || 0;
+  const { state, start, boundary, limited } = recent(fd, stat.size, from, seed);
+  if (append) cursor = prev.cursor;
+  if (cursor == null || start > from) cursor = previousPage(state, start, stat.size);
+  delete state.oldest;
+  delete state.splitEnd;
+  const canRead = () => cursor > 0 && (state.history?.length || 0) < historyLimit;
+  const recover = !append && !saved && !state.history?.length && (state.turn || state.usage);
+  if ((older || recover) && canRead()) cursor = earlier(fd, cursor, recoveryLimit, state);
   const checkpoint = state.checkpoint;
   delete state.checkpoint;
-  if (checkpoint && snapshots2) snapshots2.save(diskKey, checkpoint, stat);
+  const anchor = checkpoint || state.recovered || (append ? prev.anchor : saved);
+  if (snapshots2 && anchor && (checkpoint || state.recovered || older || saved && !stored[1]))
+    snapshots2.save(diskKey, anchor, stat, state.history?.filter((row) => row[0] <= anchor.at), cursor);
+  delete state.recovered;
   const measurement2 = state.live || state.finished;
   const sample = state.usage || measurement2 || state.context ? {
     ...state.usage,
@@ -475,6 +527,8 @@ function readCurrent(fd, stat, path, id, directory, home, head, snapshots2) {
   } : void 0;
   const receipt = {
     sample,
+    history: state.history,
+    moreHistory: canRead(),
     limited: limited || !!(!checkpoint && (state.limited || append && prev.receipt.limited)),
     restored: !!((saved || append && prev.receipt.restored) && !checkpoint && state.usage === seed.usage && !state.live)
   };
@@ -489,15 +543,17 @@ function readCurrent(fd, stat, path, id, directory, home, head, snapshots2) {
     boundary,
     state,
     receipt,
-    snapshots: snapshots2
+    snapshots: snapshots2,
+    anchor,
+    cursor
   });
   if (cache.size > 16) cache.delete(cache.keys().next().value);
   return receipt;
 }
-function readReceipt(head, id, directory, home, snapshots2) {
+function readReceipt(head, id, directory, home, snapshots2, older) {
   if (!directory) return {};
   for (const path of head.files) {
-    const result = withRollout(path, home, (fd, stat) => readCurrent(fd, stat, path, id.toLowerCase(), directory, home, head, snapshots2));
+    const result = withRollout(path, home, (fd, stat) => readCurrent(fd, stat, path, id.toLowerCase(), directory, home, head, snapshots2, older));
     if (result) return { ...result, revertedAt: head.revertedAt };
   }
   return { unavailable: head.unavailable, revertedAt: head.revertedAt };
@@ -518,9 +574,9 @@ function sourceFor(id, explicitHome) {
   }
   return primary;
 }
-function codexReceipt(id, directory, explicitHome, snapshots2) {
+function codexReceipt(id, directory, explicitHome, snapshots2, older = false) {
   const { home, head } = sourceFor(id, explicitHome);
-  return readReceipt(head, id, directory, home, snapshots2);
+  return readReceipt(head, id, directory, home, snapshots2, older);
 }
 function watchLocalCodexUsage(id, directory, onChange, explicitHome, snapshots2) {
   let stop2;
@@ -762,10 +818,10 @@ async function readAgyPanelUsage(id, signal, chat, home = homedir2(), profile = 
       if (pos < stat.size) await new Promise((resolve) => setImmediate(resolve));
     }
     if (!latest || key2(fstatSync2(fd)) !== version) return;
-    const { at, hit, input, cached, output } = latest;
+    const { at, hit: hit2, input, cached, output } = latest;
     const sample = {
       at,
-      hit,
+      hit: hit2,
       tokens: { current: { input, cached, output }, total, partial, source: "gemini" },
       sessionHit: !partial && total.input > 0 && valid2(total.cached) ? total.cached / total.input : null
     };
@@ -1094,15 +1150,17 @@ function createCodexMetricsReceiver(threadIds, onSample, options) {
 var exportedHarness = (harness) => harness === "codex" || harness === "antigravity";
 var metricsHarness = (harness) => harness === "opencode" || harness === "opencode2" || exportedHarness(harness);
 var harnessName = (harness) => ({ codex: "Codex", antigravity: "AGY", opencode: "OpenCode", opencode2: "OpenCode 2" })[harness];
-function exportedReading(scope, id, snapshots2) {
+function exportedReading(scope, id, snapshots2, older = false) {
   const store = scope.metricsDirectory;
   const label = harnessName(scope.harness);
   const codex = scope.harness === "codex";
   const empty = { external: label, at: 0, summary: { hit: null, speed: null }, canFilter: false };
   if (codex) empty.readAt = Date.now();
-  const { sample: local, revertedAt, unavailable, limited, restored } = codex ? codexReceipt(id, scope.directory, void 0, snapshots2) : {};
+  const { sample: local, revertedAt, unavailable, limited, restored, history, moreHistory } = codex ? codexReceipt(id, scope.directory, void 0, snapshots2, older) : {};
   if (codex) {
     empty.sourceLabel = "Codex \u672C\u5730\u8BB0\u5F55";
+    if (history?.length) empty.history = history;
+    if (moreHistory) empty.moreHistory = true;
     if (limited) empty.limited = true;
     if (restored) empty.restored = true;
   }
@@ -1649,7 +1707,7 @@ function failure(error) {
 
 // lib/metrics-core/reading.mjs
 var origins = { auto: "\u5BBF\u4E3B\u9009\u4E2D", inferred: "\u6839\u636E\u5DE5\u4F5C\u533A\u63A8\u5B9A", recent: "\u6700\u8FD1\u6709\u6D3B\u52A8\u7684\u4F1A\u8BDD", manual: "\u624B\u52A8\u56FA\u5B9A" };
-var rateText = (hit) => Number.isFinite(hit) ? Number((hit * 100).toFixed(1)) + "%" : "\u2014";
+var rateText = (hit2) => Number.isFinite(hit2) ? Number((hit2 * 100).toFixed(1)) + "%" : "\u2014";
 var clockText = (at) => Number.isFinite(at) && at > 0 ? new Date(at).toLocaleString() : "\u2014";
 function measurementKey(data) {
   const { summary, tokens } = data;
@@ -1769,9 +1827,9 @@ function createMetricsBar(host) {
     if (!data.persisted && data.session?.title && data.session.title !== id) title = data.session.title;
     const speed2 = data.summary.speed;
     const rate = data.estimate ?? speed2?.tps;
-    const hit = data.summary.hit;
+    const hit2 = data.summary.hit;
     const approx = data.estimate != null || speed2?.includesWait || speed2?.approximate;
-    const text = (data.external ? data.external + " \xB7 " : "") + "\u7F13\u5B58 " + (Number.isFinite(hit) ? Number((hit * 100).toFixed(1)) + (data.hitNote ? "%*" : "%") : "\u2014") + " \xB7 TPS " + (Number.isFinite(rate) ? (approx ? "\u2248 " : "") + (rate >= 1e15 ? rate.toExponential(1) : format.format(rate)) : "\u2014");
+    const text = (data.external ? data.external + " \xB7 " : "") + "\u7F13\u5B58 " + (Number.isFinite(hit2) ? Number((hit2 * 100).toFixed(1)) + (data.hitNote ? "%*" : "%") : "\u2014") + " \xB7 TPS " + (Number.isFinite(rate) ? (approx ? "\u2248 " : "") + (rate >= 1e15 ? rate.toExponential(1) : format.format(rate)) : "\u2014");
     const { partial, recent: recent2, cumulative, at: measured } = measurementDetails(data);
     const agent = data.external || "OpenCode";
     const label = safeLabel(title);
@@ -2914,7 +2972,7 @@ function startMetrics(orca, {
     if (!scope.directory || !agents.some((a) => a.agent === "antigravity" && !a.sessionId && !a.terminalId)) return scope;
     return scopeFrom(ctx, workspaces, await native.restoreRoster(ctx.workspaceId, agents), metricsHarness);
   }
-  const readExport2 = (source, id, force, panelSignal) => native.reading(source, id, exportedReading(source, id, snapshots2), force, panelSignal);
+  const readExport2 = (source, id, force, panelSignal, older) => native.reading(source, id, exportedReading(source, id, snapshots2, older), force, panelSignal);
   const follow = followChat(orca, {
     bar,
     checkpoints,
@@ -3049,7 +3107,7 @@ function startMetrics(orca, {
       if (!id) return { scope, agentId: agent.id, pendingSession: true };
       if (wantsPin) await pinSelected();
       signal.throwIfAborted();
-      const data2 = await readExport2(source, id, forceRead, signal);
+      const data2 = await readExport2(source, id, forceRead, signal, fullHistory);
       signal.throwIfAborted();
       await bar.update(source, id, data2);
       signal.throwIfAborted();

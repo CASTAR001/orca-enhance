@@ -12,17 +12,19 @@ export const exportedHarness = harness => harness === 'codex' || harness === 'an
 export const metricsHarness = harness => harness === 'opencode' || harness === 'opencode2' || exportedHarness(harness)
 export const harnessName = harness => ({ codex: 'Codex', antigravity: 'AGY', opencode: 'OpenCode', opencode2: 'OpenCode 2' })[harness]
 
-export function exportedReading(scope, id, snapshots) {
+export function exportedReading(scope, id, snapshots, older = false) {
   const store = scope.metricsDirectory
   const label = harnessName(scope.harness)
   const codex = scope.harness === 'codex'
   const empty = { external: label, at: 0, summary: { hit: null, speed: null }, canFilter: false }
   // A newer read can legitimately show an older retained turn.
   if (codex) empty.readAt = Date.now()
-  const { sample: local, revertedAt, unavailable, limited, restored } = codex ?
-    codexReceipt(id, scope.directory, undefined, snapshots) : {}
+  const { sample: local, revertedAt, unavailable, limited, restored, history, moreHistory } = codex ?
+    codexReceipt(id, scope.directory, undefined, snapshots, older) : {}
   if (codex) {
     empty.sourceLabel = 'Codex 本地记录'
+    if (history?.length) empty.history = history
+    if (moreHistory) empty.moreHistory = true
     if (limited) empty.limited = true
     if (restored) empty.restored = true
   }

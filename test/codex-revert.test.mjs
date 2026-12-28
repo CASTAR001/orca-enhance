@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -275,4 +275,112 @@ test('a locked index does not replay the original, a closed WAL does not acquire
   const files = readdirSync(f.home)
   assert.deepEqual(f.values(), [.8, .8, 10])
   assert.deepEqual(readdirSync(f.home), files)
+})
+
+test('Codex history survives live samples and reloads without logging aborts or discarded turns', async t => {
+  const f = fixture(t, false)
+  let raw, writes = 0, cache
+  const restart = async () => {
+    cache = createCodexSnapshots({ get: () => raw, set: (_, data) => { raw = data; writes++ } })
+    await cache.ready
+  }
+  const read = () => exportedReading(f.scope, id, cache)
+  const firstTwo = [[epoch+6000,.4,.6,20],[epoch+3000,.8,.8,10]]
+  await restart()
+  assert.deepEqual(read().history, firstTwo)
+  await cache.settled()
+  // A pre-history snapshot has no list. Upgrade it once without waiting for a new turn.
+  raw = JSON.stringify(JSON.parse(raw).map(entry => entry.slice(0,2)))
+  await restart()
+  assert.deepEqual(read().history, firstTwo)
+  await cache.settled()
+  assert.equal(writes,2)
+  const [begin, step, finish] = turn(7,30,20,80,150).split('\n')
+  appendFileSync(f.old,begin+'\n'+step+'\n')
+  assert.equal(read().summary.hit,.3)
+  assert.deepEqual(read().history, firstTwo)
+  assert.equal(writes,2)
+  appendFileSync(f.old,finish+'\n')
+  const completed = [[epoch+9000,.3,.75,10],...firstTwo]
+  assert.deepEqual(read().history,completed)
+  await cache.settled()
+  assert.equal(writes,3)
+  appendFileSync(f.old,turn(10,25,10,90,175).replace('task_complete','turn_aborted'))
+  await restart()
+  assert.deepEqual(read().history,completed)
+  f.db.exec('BEGIN EXCLUSIVE')
+  assert.equal(read().history,undefined)
+  f.db.exec('ROLLBACK')
+  f.select(f.write(replacement, prefix))
+  assert.deepEqual(read().history,firstTwo.slice(1))
+  f.select(f.write(later, meta()))
+  assert.equal(read().history,undefined)
+})
+
+test('older page cannot replace live numbers and persists after restart', async t => {
+  const f = fixture(t)
+  const gap = line(4,'response_item',{text:'x'.repeat(1100000)})
+  writeFileSync(f.old,first+gap+turn(5,40,40,60,120))
+  let raw
+  const store = { get: () => raw, set: (_, data) => { raw = data } }
+  const cache = createCodexSnapshots(store)
+  await cache.ready
+  const latest = exportedReading(f.scope,id,cache)
+  assert.equal(latest.moreHistory,true)
+  assert.equal(latest.history.length,1)
+  const older = exportedReading(f.scope,id,cache,true)
+  assert.deepEqual(older.history,[[epoch+7000,.4,.6,20],[epoch+3000,.8,.8,10]])
+  assert.deepEqual(older.summary,latest.summary)
+  assert.ok(!older.moreHistory)
+  await cache.settled()
+  const reload = createCodexSnapshots(store)
+  await reload.ready
+  assert.deepEqual(exportedReading(f.scope,id,reload).history,older.history)
+})
+
+test('history ring caps entries and rejects injected fields, duplicate usage and unmeasurable speed', async t => {
+  const f = fixture(t)
+  let raw
+  const load = async () => {
+    const cache = createCodexSnapshots({ get: () => raw, set: (_, data) => { raw = data } })
+    await cache.ready
+    const result = exportedReading(f.scope,id,cache)
+    await cache.settled()
+    return result.history
+  }
+  for (let i=0; i<40; i++) appendFileSync(f.old,turn(7+3*i,0,1,61+i,120))
+  const rows = await load()
+  assert.equal(rows.length,32)
+  assert.deepEqual(rows[0],[epoch+126000,0,.6,.5])
+  const json = JSON.parse(raw)
+  json[0][2][1].push('untrusted')
+  raw = JSON.stringify(json)
+  assert.deepEqual(await load(),rows)
+  assert.ok(!raw.includes('untrusted'))
+  appendFileSync(f.old,turn(127,0,1,100,120))
+  assert.deepEqual(await load(),rows)
+  appendFileSync(f.old,turn(130,0,1,101,120).replace('"duration_ms":2000','"duration_ms":100'))
+  assert.deepEqual((await load())[0],[epoch+132000,0,.6,null])
+})
+
+test('cold long conversation recovers a split completion automatically and saves it apart from live TPS', async t => {
+  const f = fixture(t)
+  const [start, usage, complete] = turn(1,80,20,20,80).split('\n')
+  const [live, step] = turn(4,40,40,60,120).split('\n')
+  writeFileSync(f.old,meta()+start+'\n')
+  truncateSync(f.old,2*1024*1024)
+  appendFileSync(f.old,'\n'+usage+'\n'+complete+'\n'+live+'\n')
+  truncateSync(f.old,9*1024*1024)
+  appendFileSync(f.old,'\n'+step+'\n')
+  let raw
+  for (let n=0;n<2;n++) {
+    const snapshots = createCodexSnapshots({get:()=>raw,set:(_,data)=>{raw=data}})
+    await snapshots.ready
+    const result = exportedReading(f.scope,id,snapshots)
+    assert.deepEqual(result.history,[[epoch+3000,.8,.8,10]])
+    assert.equal(result.summary.hit,.4)
+    assert.equal(result.summary.speed.tps,40)
+    await snapshots.settled()
+    assert.equal(JSON.parse(raw)[0][1].finished.tps,10)
+  }
 })

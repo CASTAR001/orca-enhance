@@ -75,7 +75,7 @@ export function startMetrics(orca, { clientFactory = createClient, locate = exec
     if (!scope.directory || !agents.some(a => a.agent === 'antigravity' && !a.sessionId && !a.terminalId)) return scope
     return scopeFrom(ctx, workspaces, await native.restoreRoster(ctx.workspaceId, agents), metricsHarness)
   }
-  const readExport = (source, id, force, panelSignal) => native.reading(source, id, exportedReading(source, id, snapshots), force, panelSignal)
+  const readExport = (source, id, force, panelSignal, older) => native.reading(source, id, exportedReading(source, id, snapshots, older), force, panelSignal)
   const follow = followChat(orca, { bar, checkpoints, snapshots, background, read,
     makeScope, readExport, observeScope: native.observe, agyChatFor: native.chatFor, onReceipt: receiptChanged,
     notify: () => orca.panels.post('focus-changed', {}) })
@@ -186,7 +186,7 @@ export function startMetrics(orca, { clientFactory = createClient, locate = exec
       if (!id) return { scope, agentId: agent.id, pendingSession: true }
       if (wantsPin) await pinSelected()
       signal.throwIfAborted()
-      const data = await readExport(source, id, forceRead, signal)
+      const data = await readExport(source, id, forceRead, signal, fullHistory)
       signal.throwIfAborted()
       await bar.update(source, id, data)
       signal.throwIfAborted()

@@ -1,4 +1,4 @@
-import { element as el, definitions, numeric, percent } from '../../../lib/panel.mjs'
+import { element as el, button, definitions, numeric, percent } from '../../../lib/panel.mjs'
 import { clockText, measurementDetails, origins, watchers } from '../../../lib/metrics-core/reading.mjs'
 
 const milliseconds = ms => ms < 1000 ? numeric(ms) + ' 毫秒' : numeric(ms / 1000) + ' 秒'
@@ -60,4 +60,41 @@ export function diagnosticPanel(state, open) {
   if (state.speedAt && state.speedAt !== at) rows.push(['速度采样', clockText(state.speedAt)])
   details.append(el('summary', '指标状态'), definitions(rows))
   return details
+}
+
+export function historyPanel(state, open, loadOlder) {
+  const rows = state.history || []
+  if (state.external !== 'Codex' || (!rows.length && !state.moreHistory)) return []
+  const section = el('section', null, 'turn-history')
+  section.append(el('h2', '已完成回合'))
+  function table(entries) {
+    const table = el('table')
+    const header = table.createTHead().insertRow()
+    for (const label of ['结束时间', '末次', '累计', '≈ TPS']) header.append(el('th', label))
+    const body = table.createTBody()
+    for (const [at, hit, total, tps] of entries) {
+      const row = body.insertRow()
+      const time = new Date(at)
+      const pad = n => String(n).padStart(2, '0')
+      const date = el('th', pad(time.getMonth() + 1) + '-' + pad(time.getDate()))
+      date.scope = 'row'
+      date.title = time.toLocaleString()
+      date.append(el('br'), pad(time.getHours()) + ':' + pad(time.getMinutes()))
+      row.append(date, el('td', percent(hit)), el('td', percent(total)), el('td', numeric(tps)))
+    }
+    return table
+  }
+  if (rows.length) {
+    section.append(table(rows.slice(0, 1)), el('small', '末次为最后一次请求命中率，累计截至该轮。平均 TPS 含等待。'))
+  }
+  if (rows.length > 1 || state.moreHistory) {
+    const details = el('details')
+    details.open = open
+    details.append(el('summary', rows.length > 1 ? '更早的 ' + (rows.length - 1) + ' 轮' : '查找更早回合'))
+    if (rows.length > 1) details.append(table(rows.slice(1)))
+    if (state.moreHistory) details.append(button('补读更早回合', loadOlder))
+    details.append(el('small', '最多保留 32 轮。只列能核实的回合，记录可能不连续。'))
+    section.append(details)
+  }
+  return [section]
 }

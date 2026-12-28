@@ -1,11 +1,11 @@
 import { host, element as el, choices, definitions, numeric, percent, button } from '../../../lib/panel.mjs'
 import { tokenTable } from './token-table.mjs'
 import { origins } from '../../../lib/metrics-core/reading.mjs'
-import { contextPanel, diagnosticPanel, timingPanel } from './reading-panel.mjs'
+import { contextPanel, diagnosticPanel, historyPanel, timingPanel } from './reading-panel.mjs'
 
 const main = document.getElementById('main'), selection = document.getElementById('selection')
 const filters = document.getElementById('filters')
-let latest, model = '', since = -Infinity, signature = '', archive, statusOpen = false
+let latest, model = '', since = -Infinity, signature = '', archive, statusOpen = false, historyOpen = false
 const models = choices('模型', [{ id: '', title: '全部模型' }], '', value => { model = value; void applyFilter() })
 const dayLabel = el('label', '起始日期'), day = el('input')
 day.type = 'date'; day.addEventListener('change', () => {
@@ -63,6 +63,7 @@ function usageTable(state) {
 }
 function draw() {
   const state = latest || {}
+  historyOpen = main.querySelector('.turn-history details')?.open ?? historyOpen
   statusOpen = main.querySelector('.metrics-health')?.open ?? statusOpen
   const nextSignature = JSON.stringify([state.scope?.workspaceId, state.scope?.candidates, state.agentId, state.sessions, state.archives, state.scope?.mode, state.scope?.origin, state.scope?.recent, state.session?.id, archive])
   if (nextSignature !== signature) {
@@ -105,7 +106,8 @@ function draw() {
   if (state.external) {
     const nodes = [el('p', state.external + ' · ' + state.session.title, 'quiet source')]
     if (state.warning) nodes.push(el('p', state.warning, 'bubble'))
-    if (state.note) nodes.push(el('p', state.note))
+    const history = historyPanel(state, historyOpen, () => readSelected(true))
+    if (state.note) nodes.push(el('p', state.note), ...history)
     else {
       const numbers = el('div', null, 'numbers')
       for (const [label, value] of [[state.hitLabel || '最近请求命中率', percent(state.summary.hit) + (state.hitNote ? '*' : '')],
@@ -113,7 +115,7 @@ function draw() {
         [state.speedLabel, state.summary.speed ? '≈ ' + numeric(state.summary.speed.tps) : '—']]) {
         const item = el('div', label); item.append(el('strong', value)); numbers.append(item)
       }
-      nodes.push(numbers, ...contextPanel(state), usageTable(state), ...timingPanel(state))
+      nodes.push(numbers, ...history, ...contextPanel(state), usageTable(state), ...timingPanel(state))
       if (state.hitNote) nodes.push(el('small', '* ' + state.hitNote))
       if (state.speedAt != null) nodes.push(el('small', '速度测量于 ' + new Date(state.speedAt).toLocaleString()))
     }
